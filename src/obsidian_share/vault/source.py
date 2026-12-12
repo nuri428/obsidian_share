@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +42,8 @@ class ResolvedSource:
 
 
 def _resolve_local(config: VaultConfig, allowed_roots: Sequence[Path]) -> Path:
-    assert config.local_path is not None
+    if config.local_path is None:
+        raise SourceError("a local vault needs a path")
     given = Path(os.path.abspath(config.local_path))
     real = Path(os.path.realpath(config.local_path))
     if given != real:
@@ -61,21 +63,33 @@ def _clone(
     runner: GitRunner,
     auth: RemoteAuth | None,
 ) -> None:
-    created = not dest.exists()
+    """Clone into a private staging directory and rename it into place.
+
+    Two builders racing for the same slug each get their own staging directory; the loser's
+    rename fails (the destination is no longer empty) and its staging dir is the only thing
+    cleaned up, so a finished clone can never be deleted by a concurrent failure.
+    """
+    if dest.is_symlink():
+        raise SourceError("the clone directory must not be a symbolic link")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".clone-{config.slug}-"))
     try:
         runner.run(
             None,
             "clone", "--no-tags", "--no-recurse-submodules", "--template=",
-            "--branch", config.branch, "--single-branch", "--", url, os.fspath(dest),
+            "--branch", config.branch, "--single-branch", "--", url, os.fspath(staging),
             credential=auth.credential if auth else None,
             pin_host=auth.host if auth else None,
         )
+        try:
+            os.rename(staging, dest)
+        except OSError:
+            log.info("vault %s: another loader created %s first; using it", config.slug, dest.name)
     except GitError as exc:
         log.warning("clone of vault %s failed: %s", config.slug, exc.detail or exc.public_message)
-        if created and dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)  # only ever our own, just-created directory
         raise SourceError(f"could not clone the repository: {exc.public_message}") from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)  # a no-op once it was renamed away
 
 
 def resolve_source(
@@ -92,7 +106,8 @@ def resolve_source(
         report = inspect_repo(runner, root, expected_remote=config.git_url, remote=config.remote)
         return ResolvedSource(root, report)
 
-    assert config.git_url is not None
+    if not config.git_url:
+        raise SourceError("a cloned vault needs a repository URL")
     try:
         url = url_validator(config.git_url)
     except ValueError as exc:

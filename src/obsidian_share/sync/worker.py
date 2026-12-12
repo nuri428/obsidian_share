@@ -3,16 +3,28 @@
 Deliberately synchronous: every state transition is testable against real git without an
 event loop. An asyncio loop (``sync/loop.py``) just calls ``sync_once`` from a thread.
 
-Lock order is always ``_op_lock`` (git operations on this working tree) then the index write
-lock, so a pull and an MCP write can never interleave or deadlock.
+Locking
+-------
+* One ``_op_lock`` per *working tree* (shared by every worker on the same resolved root, so an
+  old and a new runtime can never run git on one tree at once).
+* Lock order is always ``_op_lock`` then the index write lock. Callers must never take the
+  index write lock first: ``commit(..., write=...)`` runs the caller's disk write INSIDE both
+  locks in the right order, so MCP tools need no lock of their own.
+* The lock is held per git phase, never across a retry back-off sleep, and ``commit`` fails
+  fast with ``SyncBusyError`` instead of freezing a caller behind a slow network push.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+import weakref
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Self
 
 from obsidian_share.sync.gitcmd import GitError
 from obsidian_share.sync.repo import (
@@ -28,6 +40,7 @@ from obsidian_share.vault.index import VaultIndex
 
 log = logging.getLogger(__name__)
 
+DEFAULT_COMMIT_TIMEOUT = 30.0
 _ATTENTION = {
     "blocked_dirty": "pull skipped: local changes overlap incoming changes",
     "diverged_dirty": "pull skipped: history diverged while the working tree has local changes",
@@ -39,6 +52,47 @@ _REMOTE_ERRORS = {
     "error": "sync failed: git could not update the repository",
 }
 _APPLIED = ("fast_forwarded", "rebased")
+_UNSET = object()
+
+_ROOT_LOCKS_GUARD = threading.Lock()
+
+
+class _Lock:
+    """RLock wrapper that can be weakly referenced (threading.RLock cannot)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self, timeout: float = -1) -> bool:
+        return self._lock.acquire(timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> Self:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+_ROOT_LOCKS: weakref.WeakValueDictionary[str, _Lock] = weakref.WeakValueDictionary()
+
+
+def op_lock_for(root: Path) -> _Lock:
+    """The single operation lock of a working tree, keyed by its resolved path."""
+    key = os.path.realpath(root)
+    with _ROOT_LOCKS_GUARD:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = _Lock()
+            _ROOT_LOCKS[key] = lock
+        return lock
+
+
+class SyncBusyError(Exception):
+    """Another operation on this vault holds the lock too long; the caller may retry."""
 
 
 class SyncWorker:
@@ -52,6 +106,7 @@ class SyncWorker:
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
         label: str = "vault",
+        last_head: object = _UNSET,
     ) -> None:
         self.label = label
         self.repo = repo
@@ -60,10 +115,14 @@ class SyncWorker:
         self._auth = auth
         self._clock = clock
         self._sleep = sleep
-        self._op_lock = threading.RLock()
+        self._op_lock = op_lock_for(repo.path)
         self._status = SyncStatus()
         self._push_requested = False
-        self._last_head: str | None = self._current_head()
+        self._closed = False
+        self._dirty_stamps: dict[str, tuple[int, int] | None] = {}
+        # Callers that built the index should pass the HEAD they read BEFORE building it, so a
+        # commit landing in between is not missed.
+        self._last_head: str | None = self._current_head() if last_head is _UNSET else last_head  # type: ignore[assignment]
 
     # ---- read side ---------------------------------------------------------------
     def status(self) -> SyncStatus:
@@ -71,6 +130,19 @@ class SyncWorker:
 
     def push_requested(self) -> bool:
         return self._push_requested
+
+    def close(self) -> None:
+        self._closed = True
+
+    def reopen(self) -> None:
+        self._closed = False
+
+    def quiesce(self, timeout: float) -> bool:
+        """Wait until no git operation is running on this tree (used after a stop timed out)."""
+        if not self._op_lock.acquire(timeout=timeout):
+            return False
+        self._op_lock.release()
+        return True
 
     def _current_head(self) -> str | None:
         try:
@@ -85,11 +157,39 @@ class SyncWorker:
             return self._status.unpushed
 
     # ---- writes made by the server itself (MCP) --------------------------------------
+    @contextmanager
+    def _write_locks(self, timeout: float) -> Iterator[None]:
+        if not self._op_lock.acquire(timeout=timeout):
+            raise SyncBusyError("another operation on this vault is still running")
+        try:
+            if not self.index.write_lock.acquire(timeout=timeout):
+                raise SyncBusyError("the index is busy")
+            try:
+                yield
+            finally:
+                self.index.write_lock.release()
+        finally:
+            self._op_lock.release()
+
     def commit(
-        self, paths: Sequence[str], message: str, *, author: Identity | None = None
+        self,
+        paths: Sequence[str],
+        message: str,
+        *,
+        author: Identity | None = None,
+        write: Callable[[], None] | None = None,
+        timeout: float = DEFAULT_COMMIT_TIMEOUT,
     ) -> str | None:
-        """Commit exactly ``paths`` (already written to disk) and index them immediately."""
-        with self._op_lock, self.index.write_lock:
+        """Run ``write`` (the caller's disk changes) and commit exactly ``paths``, then index
+        them, all under the operation lock and the index lock in the correct order.
+
+        Raises ``SyncBusyError`` instead of waiting indefinitely. If ``write`` succeeded but the
+        commit is refused (bad repo state, mass-deletion guard) the files stay written and the
+        caller decides what to do with them.
+        """
+        with self._write_locks(timeout):
+            if write is not None:
+                write()
             sha = self.repo.commit_paths(paths, message, author=author)
             if sha is None:
                 return None
@@ -103,40 +203,48 @@ class SyncWorker:
 
     # ---- the sync cycle ------------------------------------------------------------
     def sync_once(self) -> SyncReport:
-        with self._op_lock:
-            try:
-                if self.settings.sync_owner == "external":
-                    return self._sync_external()
-                return self._sync_server()
-            except RepoStateError as exc:
-                return self._blocked(exc.problems)
-            except GitError as exc:
-                log.warning("sync failed: %s", exc.detail or exc.public_message)
-                return self._finish("error", f"sync failed: {exc.public_message}")
+        if self._closed:
+            return SyncReport("blocked")
+        try:
+            if self.settings.sync_owner == "external":
+                return self._sync_external()
+            return self._sync_server()
+        except RepoStateError as exc:
+            return self._blocked(exc.problems)
+        except GitError as exc:
+            log.warning("sync failed: %s", exc.detail or exc.public_message)
+            return self._finish("error", f"sync failed: {exc.public_message}")
+
+    def record_failure(self, message: str) -> None:
+        """Surface an unexpected crash of the sync machinery in the vault's status."""
+        self._finish("error", message)
 
     def _sync_server(self) -> SyncReport:
         auth = self._auth()
-        pull = self.repo.pull(auth)
-        if (report := self._pull_problem(pull)) is not None:
-            return report
-        self._apply(pull)
+        with self._op_lock:
+            pull = self.repo.pull(auth)
+            if (report := self._pull_problem(pull)) is not None:
+                return report
+            self._apply(pull)
+            self._reindex_working_tree()
         if self.settings.auto_push and (report := self._push_with_retries(auth)) is not None:
             return report
         return self._finish("synced")
 
     def _sync_external(self) -> SyncReport:
-        """The server neither fetches nor pushes; it only follows whatever HEAD the owner
-        (Obsidian Git / the user) moved to."""
-        state = self.repo.preflight()
-        blocking = [p for p in state.problems if p.code not in {"locked", "no_remote"}]
-        if blocking:
-            return self._blocked(blocking)
-        if self._last_head is None:
-            self.index.rebuild()
-        elif state.head != self._last_head and state.head is not None:
-            changed, removed = self.repo.diff_names(self._last_head, state.head)
-            self._apply_paths(changed, removed)
-        self._last_head = state.head
+        """The server neither fetches nor pushes; it follows whatever HEAD and working tree the
+        owner (Obsidian Git / the user) produced."""
+        with self._op_lock:
+            state = self.repo.preflight()
+            blocking = [p for p in state.problems if p.code not in {"locked", "no_remote"}]
+            if blocking:
+                return self._blocked(blocking)
+            if self._last_head is None:
+                self.index.rebuild()
+            elif state.head is not None and state.head != self._last_head:
+                self._apply_range(self._last_head, state.head)
+            self._last_head = state.head
+            self._reindex_working_tree()
         return self._finish("synced")
 
     # ---- helpers ------------------------------------------------------------------
@@ -152,23 +260,66 @@ class SyncWorker:
         return None
 
     def _apply(self, pull: PullResult) -> None:
-        if pull.status in _APPLIED:
+        if pull.status not in _APPLIED:
+            return
+        if pull.rescan:
+            log.warning("vault %s: change list unavailable, re-scanning the whole vault", self.label)
+            self.index.rebuild()
+        else:
             self._apply_paths(pull.changed, pull.removed)
-            self._last_head = pull.new_head
+        self._last_head = pull.new_head
+
+    def _apply_range(self, old: str, new: str) -> None:
+        try:
+            changed, removed = self.repo.diff_names(old, new)
+        except GitError as exc:
+            # old HEAD unreachable (history rewrite / gc) or diff too large: trust nothing
+            log.warning("vault %s: cannot diff %s..%s (%s); re-scanning", self.label, old[:8], new[:8], exc.public_message)
+            self.index.rebuild()
+            return
+        self._apply_paths(changed, removed)
 
     def _apply_paths(self, changed: Sequence[str], removed: Sequence[str]) -> None:
         non_notes = any(not p.lower().endswith(".md") for p in (*changed, *removed))
         self.index.apply(changed=changed, removed=removed, rescan_assets=non_notes)
 
+    def _stamp(self, rel: str) -> tuple[int, int] | None:
+        try:
+            info = os.lstat(self.repo.path / rel)
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    def _reindex_working_tree(self) -> None:
+        """Reflect uncommitted edits (Obsidian saving a note) in the index: git only reports them
+        as dirty paths, so follow those, and re-read paths that stopped being dirty (a revert).
+        Publishes a snapshot only when some stamp actually changed."""
+        try:
+            entries = self.repo.dirty_paths()
+        except GitError as exc:
+            log.warning("vault %s: cannot list working tree changes: %s", self.label, exc.public_message)
+            return
+        current = {p: self._stamp(p) for _code, p in entries if p.lower().endswith(".md")}
+        touched = [
+            path
+            for path in current.keys() | self._dirty_stamps.keys()
+            if current.get(path, "gone") != self._dirty_stamps.get(path, "gone")
+        ]
+        if touched:
+            self.index.apply(changed=sorted(touched))
+        self._dirty_stamps = current
+
     def _push_with_retries(self, auth: RemoteAuth | None) -> SyncReport | None:
         """Push; if the remote moved, pull and try again, at most ``max_push_attempts`` times
-        with exponential backoff. Auth and unknown errors are never retried."""
+        with exponential backoff (the sleep happens OUTSIDE the lock). Auth and unknown errors
+        are never retried."""
         attempts = self.settings.max_push_attempts
         for attempt in range(attempts):
-            if self.repo.unpushed() == 0:
-                self._push_requested = False
-                return None
-            result = self.repo.push(auth)
+            with self._op_lock:
+                if self.repo.unpushed() == 0:
+                    self._push_requested = False
+                    return None
+                result = self.repo.push(auth)
             if result.status == "pushed":
                 self._push_requested = False
                 return None
@@ -182,10 +333,11 @@ class SyncWorker:
             if attempt == attempts - 1:
                 break
             self._sleep(self.settings.retry_backoff * (2**attempt))
-            pull = self.repo.pull(auth)
-            if (report := self._pull_problem(pull)) is not None:
-                return report
-            self._apply(pull)
+            with self._op_lock:
+                pull = self.repo.pull(auth)
+                if (report := self._pull_problem(pull)) is not None:
+                    return report
+                self._apply(pull)
         return self._finish("attention", "push rejected repeatedly: the remote keeps changing")
 
     def _blocked(self, problems: Sequence[Problem]) -> SyncReport:
@@ -207,10 +359,10 @@ class SyncWorker:
         before = self._status
         self._status = SyncStatus(
             state=state,
-            last_sync_at=self._clock() if outcome == "synced" else self._status.last_sync_at,
+            last_sync_at=self._clock() if outcome == "synced" else before.last_sync_at,
             last_error=error,
-            unpushed=self._unpushed() if outcome in {"synced", "attention"} else self._status.unpushed,
-            head=self._current_head() or self._status.head,
+            unpushed=self._unpushed() if outcome in {"synced", "attention"} else before.unpushed,
+            head=self._current_head() or before.head,
         )
         self._log_transition(before, self._status)
         return SyncReport(outcome)

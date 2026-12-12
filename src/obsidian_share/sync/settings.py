@@ -11,13 +11,13 @@ SYNC_OWNERS = ("server", "external")
 class SyncSettings:
     """``sync_owner="server"``: the server fetches, fast-forwards and pushes.
     ``sync_owner="external"``: Obsidian Git (or the user) owns pull/push; the server only
-    follows HEAD, and commits just the paths it wrote itself."""
+    follows HEAD and the working tree, and commits just the paths it wrote itself.
+    (Auto-committing the owner's own edits is not implemented.)"""
 
     pull_interval: float = 60.0
     push_debounce: float = 5.0
     auto_push: bool = True
     sync_owner: str = "server"
-    commit_external: bool = False
     max_push_attempts: int = 3
     retry_backoff: float = 2.0
     max_delete_ratio: float = 0.5

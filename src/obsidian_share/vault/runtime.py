@@ -4,22 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Sequence
-from dataclasses import dataclass
+import logging
+from collections.abc import Callable, Sequence
+from concurrent.futures import Executor
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 
 from obsidian_share.sync.loop import SyncLoop
 from obsidian_share.sync.repo import GitRepo, Identity
-from obsidian_share.sync.settings import SyncStatus
+from obsidian_share.sync.settings import SyncSettings, SyncStatus
 from obsidian_share.sync.worker import SyncWorker
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
+from obsidian_share.vault.paths import ensure_note_path
 
+log = logging.getLogger(__name__)
 STOP_TIMEOUT = 30.0
 
 
 class ReadOnlyVaultError(Exception):
     """A write was attempted on a vault the server may not modify (and why)."""
+
+
+class RuntimeClosedError(ReadOnlyVaultError):
+    """The runtime was replaced, removed or shut down; the caller holds a stale handle."""
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,8 @@ class VaultRuntime:
         self.read_only_reason = read_only_reason
         self.loop: SyncLoop | None = None
         self.task: asyncio.Task[None] | None = None
+        self.closed = False
+        self._executor: Executor | None = None
 
     @property
     def sync_enabled(self) -> bool:
@@ -59,40 +70,96 @@ class VaultRuntime:
 
     # ---- writes (MCP) ------------------------------------------------------------
     def commit(
-        self, paths: Sequence[str], message: str, *, author: Identity | None = None
+        self,
+        paths: Sequence[str],
+        message: str,
+        *,
+        author: Identity | None = None,
+        write: Callable[[], None] | None = None,
     ) -> str | None:
-        """Commit paths the caller already wrote, index them, and schedule a debounced push."""
+        """Commit note paths and index them, then schedule a debounced push.
+
+        Blocking (runs git): async code must use ``acommit``. ``write`` performs the caller's disk
+        changes inside the locks. Only markdown notes may be committed through here: an agent must
+        not be able to push ``.github/workflows/*``, ``.gitattributes``, scripts or directories
+        under the server's credential.
+        """
+        if self.closed:
+            raise RuntimeClosedError("this vault was reloaded or shut down; retry with a fresh handle")
+        if not self.config.enabled:
+            raise ReadOnlyVaultError("this vault is disabled")
         if self.worker is None:
             raise ReadOnlyVaultError(self.read_only_reason or "this vault is read-only")
-        sha = self.worker.commit(paths, message, author=author)
+        rels = [ensure_note_path(p) for p in paths]
+        sha = self.worker.commit(rels, message, author=author, write=write)
         if sha is not None and self.loop is not None:
             self.loop.notify_commit()
         return sha
+
+    async def acommit(
+        self,
+        paths: Sequence[str],
+        message: str,
+        *,
+        author: Identity | None = None,
+        write: Callable[[], None] | None = None,
+    ) -> str | None:
+        """``commit`` on the sync executor, so a slow network push can never block the event loop."""
+        call = partial(self.commit, paths, message, author=author, write=write)
+        return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
     def kick(self) -> None:
         """Ask the background loop to sync now (webhook / 'sync now')."""
         if self.loop is not None:
             self.loop.kick()
 
+    def reconfigure(self, sync: SyncSettings) -> None:
+        """Apply new sync settings without rebuilding the index (hot reload)."""
+        self.config = replace(self.config, sync=sync)
+        if self.worker is not None:
+            self.worker.settings = sync
+        if self.loop is not None:
+            self.loop.settings = sync
+            self.loop.kick()
+
     # ---- lifecycle ------------------------------------------------------------------
-    def start(self) -> None:
-        if self.worker is None or not self.config.auto_sync:
+    def start(self, executor: Executor | None = None) -> None:
+        self._executor = executor
+        self.closed = False
+        if self.worker is not None:
+            self.worker.reopen()
+        if self.worker is None or not self.config.enabled or not self.config.auto_sync:
             return
         if self.task is not None and not self.task.done():
             return
-        self.loop = SyncLoop(self.worker, self.config.sync)
+        self.loop = SyncLoop(self.worker, self.config.sync, executor=executor)
         self.task = asyncio.get_running_loop().create_task(self.loop.run())
 
     async def stop(self) -> None:
-        if self.loop is None or self.task is None:
+        """Stop the loop and refuse further commits. If the sync thread cannot be interrupted
+        (a stalled git call), wait for it to release the tree before returning, so a replacement
+        never runs git on the same working tree concurrently."""
+        self.closed = True
+        if self.worker is not None:
+            self.worker.close()
+        loop, task = self.loop, self.task
+        if loop is None or task is None:
             return
-        await self.loop.stop()
+        await loop.stop()
+        timed_out = False
         try:
-            await asyncio.wait_for(asyncio.shield(self.task), timeout=STOP_TIMEOUT)
+            await asyncio.wait_for(asyncio.shield(task), timeout=STOP_TIMEOUT)
         except TimeoutError:
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.task
+            timed_out = True
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        except Exception:
+            log.exception("vault %s: sync loop ended with an error", self.config.slug)
+        finally:
+            self.loop = None
+        if timed_out and self.worker is not None and not await asyncio.to_thread(self.worker.quiesce, STOP_TIMEOUT):
+            log.error("vault %s: a git operation is still running after shutdown", self.config.slug)
 
     def status(self) -> RuntimeStatus:
         return RuntimeStatus(

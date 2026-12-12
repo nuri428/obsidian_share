@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from concurrent.futures import Executor
 from typing import Protocol
 
 from obsidian_share.sync.settings import SyncReport, SyncSettings
@@ -26,17 +27,23 @@ DEFAULT_MAX_BACKOFF = 900.0
 class _Worker(Protocol):
     def sync_once(self) -> SyncReport: ...
 
-    def push_requested(self) -> bool: ...
+    def record_failure(self, message: str) -> None: ...
 
 
 class SyncLoop:
     def __init__(
-        self, worker: _Worker, settings: SyncSettings, *, max_backoff: float = DEFAULT_MAX_BACKOFF
+        self,
+        worker: _Worker,
+        settings: SyncSettings,
+        *,
+        max_backoff: float = DEFAULT_MAX_BACKOFF,
+        executor: Executor | None = None,
     ) -> None:
         if max_backoff <= 0:
             raise ValueError("max_backoff must be positive")
         self.worker = worker
-        self.settings = settings
+        self.settings = settings  # may be swapped at runtime (hot reload); read each cycle
+        self._executor = executor
         self.consecutive_failures = 0
         self._max_backoff = max_backoff
         self._wake: asyncio.Event | None = None
@@ -48,7 +55,12 @@ class SyncLoop:
     # ---- thread-safe controls -------------------------------------------------------
     def _signal(self) -> None:
         if self._loop is not None and self._wake is not None:
-            self._loop.call_soon_threadsafe(self._wake.set)
+            try:
+                self._loop.call_soon_threadsafe(self._wake.set)
+            except RuntimeError:
+                # the event loop is already closed (shutdown): nothing left to wake, and a commit
+                # that already succeeded must not fail because of it
+                log.debug("sync loop is closed; wake-up dropped")
 
     def notify_commit(self) -> None:
         """Called after the server committed something: schedule a debounced sync."""
@@ -95,9 +107,14 @@ class SyncLoop:
             next_pull = time.monotonic() + self._next_pull_delay()
 
     async def _sync(self) -> bool:
+        running = asyncio.get_running_loop()
         try:
-            report = await asyncio.to_thread(self.worker.sync_once)
+            report = await running.run_in_executor(self._executor, self.worker.sync_once)
         except Exception:
             log.exception("sync worker crashed; will retry")
+            try:
+                self.worker.record_failure("sync worker crashed unexpectedly; see the server log")
+            except Exception:
+                log.exception("could not record the crash in the vault status")
             return True
         return report.outcome in {"error", "blocked"}

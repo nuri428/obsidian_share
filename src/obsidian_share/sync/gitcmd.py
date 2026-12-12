@@ -77,9 +77,14 @@ class GitResult:
 _USERINFO = re.compile(r"((?:https?|ssh)://)[^/\s'\"]*@")
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
 def redact(text: str, *, secrets: Iterable[str] = ()) -> str:
-    """Strip URL userinfo and any known secret values from text destined for logs or UI."""
-    cleaned = _USERINFO.sub(r"\1***@", text)
+    """Strip URL userinfo, known secret values and control characters from text destined for
+    logs or UI. A hostile remote controls `remote:` messages and file names, and escape
+    sequences or CR/NUL in them could forge log lines."""
+    cleaned = _CONTROL.sub(" ", _USERINFO.sub(r"\1***@", text))
     for secret in secrets:
         if secret:
             cleaned = cleaned.replace(secret, "***")
@@ -371,7 +376,12 @@ class GitRunner:
             }
             secrets = (credential.token,)
         stdout, stderr, code = self._execute(command, extra, input_text, timeout)
+        truncated = len(stdout) > MAX_OUTPUT_CHARS or len(stderr) > MAX_OUTPUT_CHARS
         result = GitResult(code, stdout[:MAX_OUTPUT_CHARS], redact(stderr[:MAX_OUTPUT_CHARS], secrets=secrets))
+        if check and truncated:
+            # A silently truncated `diff --name-status` would hide deletions from the index, so
+            # callers must see an error and fall back to a full rescan.
+            raise GitError("git output exceeded the size limit", returncode=code)
         if check and result.returncode != 0:
             raise GitError(
                 f"git command failed (exit {result.returncode})",

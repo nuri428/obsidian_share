@@ -23,6 +23,8 @@ from pathlib import Path
 from obsidian_share.sync.adopt import ConfigReport, config_report
 from obsidian_share.sync.credentials import Credential
 from obsidian_share.sync.gitcmd import GitError, GitResult, GitRunner, validate_remote_url
+from obsidian_share.sync.guards import mass_delete_blocked
+from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.vault.paths import normalize_rel
 
 DEFAULT_NAME = "obsidian-share"
@@ -109,6 +111,14 @@ class RepoState:
         return not self.problems
 
 
+class MassDeleteError(Exception):
+    """A commit would delete most of the vault (e.g. a mount that failed and looks empty)."""
+
+    def __init__(self, deleted: int, total: int) -> None:
+        self.deleted, self.total = deleted, total
+        super().__init__(f"refusing to delete {deleted} of {total} tracked files in one commit")
+
+
 class RepoStateError(Exception):
     """The repository is in a state where the server must not write."""
 
@@ -128,6 +138,9 @@ class PullResult:
     removed: tuple[str, ...] = ()
     problems: tuple[Problem, ...] = ()
     detail: str = ""
+    # True when the changed/removed lists could not be computed (diff too large / unavailable):
+    # the caller must re-scan the whole vault instead of trusting them.
+    rescan: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +180,7 @@ class GitRepo:
         remote: str = "origin",
         expected_remote: str | None = None,
         url_validator: Callable[[str], str] | None = None,
+        sync_settings: SyncSettings | None = None,
         sleep: Callable[[float], None] = time.sleep,
         lock_retries: int = 4,
         lock_backoff: float = 0.1,
@@ -179,6 +193,7 @@ class GitRepo:
         self.remote = remote
         self.expected_remote = expected_remote
         self._url_validator = url_validator
+        self._settings = sync_settings or SyncSettings()
         self._sleep = sleep
         self._lock_retries = lock_retries
         self._lock_backoff = lock_backoff
@@ -330,6 +345,12 @@ class GitRepo:
     def tracked_count(self) -> int:
         return len([f for f in self._git("ls-files", "-z").stdout.split("\0") if f])
 
+    def head_file_count(self) -> int:
+        """Files in the last commit: the denominator for "how much of the vault is deleted". The
+        index is no good for this, because staging a deletion removes it from the index."""
+        out = self._git("ls-tree", "-r", "-z", "--name-only", "HEAD").stdout
+        return len([f for f in out.split("\0") if f])
+
     def ahead_behind(self) -> tuple[int, int]:
         known = self._git("rev-parse", "-q", "--verify", self._remote_ref, check=False)
         if known.returncode != 0:
@@ -367,9 +388,16 @@ class GitRepo:
         text = _CONTROL.sub(" ", message).strip()[:MAX_MESSAGE] or "update"
 
         self._git("add", "-A", "--", *rels, retry_lock=True)
-        staged = self._git("diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--", *rels)
-        if not staged.stdout.strip("\0"):
+        staged = self._git("diff", "--cached", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--", *rels)
+        fields = [f for f in staged.stdout.split("\0") if f]
+        if not fields:
             return None
+        deleted = sum(1 for status in fields[0::2] if status.startswith("D"))
+        if deleted:
+            total = self.head_file_count()
+            if mass_delete_blocked(deleted, total, self._settings):
+                self._git("reset", "-q", "--", *rels)  # unstage ONLY what we staged; the work tree is untouched
+                raise MassDeleteError(deleted, total)
         self._git(
             *self._identity_args(who),
             "commit", "--only", "--no-verify", "-m", text, "--", *rels,
@@ -421,7 +449,11 @@ class GitRepo:
             status = "rebased"
 
         new = self.head()
-        changed, removed = self.diff_names(old or new, new)
+        try:
+            changed, removed = self.diff_names(old or new, new)
+        except GitError as exc:
+            # The merge already happened: never leave the index to trust a missing list.
+            return PullResult(status, old, new, detail=exc.detail, rescan=True)
         return PullResult(status, old, new, changed, removed)
 
     def push(self, auth: RemoteAuth | None = None) -> PushResult:

@@ -21,6 +21,7 @@ from obsidian_share.sync.settings import SYNC_OWNERS, SyncSettings
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
 from obsidian_share.vault.registry import VaultRegistry
+from obsidian_share.vault.source import SourceError
 from obsidian_share.vault.visibility import DefaultPolicy, PublishRules
 from obsidian_share.web.registry_site import RegistrySiteProvider
 from obsidian_share.web.site import SiteSettings, StaticSiteProvider, VaultView
@@ -95,7 +96,10 @@ def build_registry(args: argparse.Namespace) -> tuple[VaultRegistry, RegistrySit
         rules=PublishRules(default_policy=policy),
         sync=SyncSettings(sync_owner=args.sync_owner, pull_interval=args.pull_interval),
     )
-    runtime = registry.add_blocking(config)
+    try:
+        runtime = registry.add_blocking(config)
+    except SourceError as exc:
+        raise SystemExit(f"cannot load the vault: {exc.public_message}") from None
     if runtime.read_only_reason:
         sys.stderr.write(f"note: serving read-only, sync disabled: {runtime.read_only_reason}\n")
     return registry, RegistrySiteProvider(registry, lambda: _site(args))
