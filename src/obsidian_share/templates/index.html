@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="home">
+  <p class="muted small">공개 노트 {{ note_count }}개</p>
+  <div id="graph" class="graph graph-full" data-endpoint="{{ prefix }}/api/graph" role="img" aria-label="노트 연결 그래프"></div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="/static/js/vendor/force-graph.min.js"></script>
+<script src="/static/js/graph.js" defer></script>
+{% endblock %}

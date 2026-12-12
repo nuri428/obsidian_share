@@ -119,3 +119,33 @@ def test_sha_changes_with_content(vault, index):
     write(vault, "Home.md", "changed")
     index.update_file("Home.md")
     assert index.get("Home.md").sha != before
+
+
+def test_version_bumps_on_every_mutation(vault, index):
+    v0 = index.version
+    write(vault, "New.md", "x")
+    index.update_file("New.md")
+    v1 = index.version
+    index.remove_file("New.md")
+    v2 = index.version
+    index.set_rules(PublishRules(default_policy="opt_out"))
+    assert v0 < v1 < v2 < index.version
+
+
+def test_local_graph_depth_and_privacy(index):
+    one = index.local_graph("Home.md", depth=1, public_only=True)
+    ids = {n["id"] for n in one["nodes"]}
+    assert ids == {"Home.md", "Alpha.md", "folder/Beta.md", "한글.md"}
+    assert all(e["source"] in ids and e["target"] in ids for e in one["edges"])
+    assert index.local_graph("Nope.md", depth=1, public_only=True) == {"nodes": [], "edges": []}
+    full = index.local_graph("Alpha.md", depth=1, public_only=False)
+    assert "Secret.md" in {n["id"] for n in full["nodes"]}
+
+
+def test_search_snippet_is_plain_text(tmp_path):
+    write(tmp_path, "N.md", "# Title\nsee [[Other|the other]] and [[Plain]] with **bold** `code` needle here\n")
+    idx = VaultIndex.build(tmp_path, PublishRules(default_policy="opt_out"))
+    snippet = idx.search("needle", public_only=True)[0]["snippet"]
+    assert "needle" in snippet
+    assert not any(token in snippet for token in ("[[", "]]", "**", "`", "# "))
+    assert "the other" in snippet and "Plain" in snippet

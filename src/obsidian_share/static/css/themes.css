@@ -1,0 +1,9 @@
+/* Theme presets: only variable values. [data-mode] is set by js/theme-init.js. */
+[data-theme-preset="obsidian"] { --bg: #ffffff; --fg: #1f2328; --muted: #6b7280; --border: #e5e7eb; --surface: #f6f7f9; --code-bg: #f1f2f4; }
+[data-theme-preset="obsidian"][data-mode="dark"] { --bg: #1e1e1e; --fg: #dcddde; --muted: #9ca3af; --border: #363636; --surface: #262626; --code-bg: #2d2d2d; }
+[data-theme-preset="minimal"] { --bg: #ffffff; --fg: #111111; --muted: #666666; --border: #eeeeee; --surface: #fafafa; --code-bg: #f4f4f4; }
+[data-theme-preset="minimal"][data-mode="dark"] { --bg: #111111; --fg: #eeeeee; --muted: #999999; --border: #2a2a2a; --surface: #181818; --code-bg: #202020; }
+[data-theme-preset="sepia"] { --bg: #f4ecd8; --fg: #5b4636; --muted: #8a7560; --border: #e2d5b5; --surface: #efe5cc; --code-bg: #eadfc4; }
+[data-theme-preset="sepia"][data-mode="dark"] { --bg: #2b2118; --fg: #e6d5b8; --muted: #b09c80; --border: #4a3a2a; --surface: #33281d; --code-bg: #3d3023; }
+[data-theme-preset="nord"] { --bg: #eceff4; --fg: #2e3440; --muted: #4c566a; --border: #d8dee9; --surface: #e5e9f0; --code-bg: #dde3ec; }
+[data-theme-preset="nord"][data-mode="dark"] { --bg: #2e3440; --fg: #eceff4; --muted: #a3b1c6; --border: #434c5e; --surface: #3b4252; --code-bg: #434c5e; }

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="prose">
+  <div class="note-title" role="heading" aria-level="1">볼트</div>
+  <ul>{% for v in vaults %}<li><a href="/v/{{ v.slug }}/">{{ v.name }}</a></li>{% endfor %}</ul>
+</section>
+{% endblock %}

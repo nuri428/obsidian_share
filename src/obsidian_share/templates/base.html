@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ko" data-theme-preset="{{ site.safe_preset }}" data-default-mode="{{ site.safe_mode }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ site.site_title }}{% endblock %}</title>
+  {% block meta %}{% endblock %}
+  <script src="/static/js/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/themes.css">
+  <link rel="stylesheet" href="/static/css/pygments.css">
+  <style>:root { --accent: {{ site.safe_accent }}; }</style>
+</head>
+<body>
+  <header class="topbar">
+    <button class="icon-btn" id="sidebar-toggle" type="button" aria-label="목록 열기/닫기">☰</button>
+    <a class="brand" href="{{ prefix }}/">
+      {% if site.safe_logo_url %}<img src="{{ site.safe_logo_url }}" alt="" class="brand-logo">{% endif %}
+      <span>{{ vault.name if vault and multi_vault else site.site_title }}</span>
+    </a>
+    {% if multi_vault %}<a class="muted small" href="/">볼트 목록</a>{% endif %}
+    {% if vault %}
+    <div class="search">
+      <input id="search-input" type="search" placeholder="검색" autocomplete="off"
+             aria-label="노트 검색" data-endpoint="{{ prefix }}/api/search">
+      <ul id="search-results" class="search-results" hidden></ul>
+    </div>
+    {% endif %}
+    <button class="icon-btn" id="mode-toggle" type="button" aria-label="라이트/다크 전환">◐</button>
+  </header>
+  <div class="layout">
+    {% if tree %}
+    <nav class="sidebar" id="sidebar" aria-label="노트 목록">
+      {% macro branch(node) %}
+        <ul>
+        {% for child in node.sorted_children() %}
+          {% if child.path %}
+            <li><a href="{{ prefix }}/n/{{ child.path[:-3]|urlencode_path }}">{{ child.name }}</a></li>
+          {% else %}
+            <li><details><summary>{{ child.name }}</summary>{{ branch(child) }}</details></li>
+          {% endif %}
+        {% endfor %}
+        </ul>
+      {% endmacro %}
+      {{ branch(tree) }}
+    </nav>
+    {% endif %}
+    <main class="content">{% block content %}{% endblock %}</main>
+  </div>
+  {% if site.footer_text %}<footer class="footer muted small">{{ site.footer_text }}</footer>{% endif %}
+  {% block scripts %}{% endblock %}
+  <script src="/static/js/theme-toggle.js" defer></script>
+  <script src="/static/js/search.js" defer></script>
+</body>
+</html>

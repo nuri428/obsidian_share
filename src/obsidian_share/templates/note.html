@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ record.title }} · {{ site.site_title }}{% endblock %}
+{% block meta %}{% if meta.description %}<meta name="description" content="{{ meta.description }}">{% endif %}{% endblock %}
+{% block content %}
+<div class="note-grid">
+  <article class="prose">
+    {% if not (toc and toc[0].level == 1) %}<div class="note-title" role="heading" aria-level="1">{{ record.title }}</div>{% endif %}
+    <div class="note-meta muted small">
+      {% if meta.author %}<span>{{ meta.author }}</span>{% endif %}
+      {% if meta.date %}<span>{{ meta.date }}</span>{% endif %}
+      {% for tag in tags %}<span class="tag">#{{ tag }}</span>{% endfor %}
+    </div>
+    {{ html|safe }}
+  </article>
+  <aside class="note-aside">
+    {% if toc %}
+    <section><h2 class="aside-title">목차</h2>
+      <ul class="toc">{% for item in toc %}<li class="toc-l{{ item.level }}"><a href="#{{ item.id }}">{{ item.text }}</a></li>{% endfor %}</ul>
+    </section>
+    {% endif %}
+    {% if backlinks %}
+    <section><h2 class="aside-title">백링크</h2>
+      <ul>{% for b in backlinks %}<li><a href="{{ b.url }}">{{ b.title }}</a></li>{% endfor %}</ul>
+    </section>
+    {% endif %}
+    <section><h2 class="aside-title">연결</h2>
+      <div id="local-graph" class="graph graph-local"
+           data-endpoint="{{ prefix }}/api/graph?center={{ record.path|urlencode_path }}&depth=1"
+           data-center="{{ record.path }}"></div>
+    </section>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/js/vendor/force-graph.min.js"></script>
+<script src="/static/js/graph.js" defer></script>
+{% endblock %}

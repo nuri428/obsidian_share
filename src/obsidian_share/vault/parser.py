@@ -7,18 +7,20 @@ never disagree about what a note contains.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import frontmatter
 import yaml
 
-_FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.MULTILINE | re.DOTALL)
+_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
 _WIKILINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]")
-_TAG = re.compile(r"(?<![\w/#&])#([^\W\d][\w/-]*|\d+[\w/-]*[^\W\d][\w/-]*)", re.UNICODE)
-_URL = re.compile(r"\w+://\S+")
-_H1 = re.compile(r"^#\s+(.+?)\s*#*\s*$", re.MULTILINE)
+# A tag must contain at least one non-digit word char (so "#123" is not a tag). The lookahead
+# keeps matching linear; the (?<!\w) guards stop a regex engine retrying inside long runs.
+_TAG = re.compile(r"(?<![\w/#&])#((?=[\w/-]*[^\W\d])[\w/-]+)", re.UNICODE)
+_URL = re.compile(r"(?<!\w)\w+://\S+")
+_H1 = re.compile(r"^#[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class ParsedNote:
     body: str
     links: tuple[WikiLink, ...] = ()
     tags: frozenset[str] = frozenset()
-    aliases: list[str] = field(default_factory=list)
+    aliases: tuple[str, ...] = ()
 
     def title(self, fallback: str) -> str:
         fm_title = self.frontmatter.get("title")
@@ -45,8 +47,30 @@ class ParsedNote:
         return match.group(1) if match else fallback
 
 
+def _fenced_lines_removed(text: str) -> str:
+    """Blank out fenced code blocks following CommonMark: the closing fence must use the same
+    character, be at least as long as the opener and carry no info string. An unclosed fence
+    runs to the end of the document. Single pass, so cost is linear in the input."""
+    out: list[str] = []
+    marker: str | None = None
+    for line in text.splitlines():
+        if marker is None:
+            opened = _FENCE_OPEN.match(line)
+            if opened:
+                marker = opened.group(1)
+                out.append("")
+            else:
+                out.append(line)
+            continue
+        stripped = line.strip()
+        if stripped and set(stripped) == {marker[0]} and len(stripped) >= len(marker):
+            marker = None
+        out.append("")
+    return "\n".join(out)
+
+
 def _strip_code(text: str) -> str:
-    return _INLINE_CODE.sub("", _FENCE.sub("", text))
+    return _INLINE_CODE.sub("", _fenced_lines_removed(text))
 
 
 def _as_list(value: Any) -> list[str]:
@@ -105,5 +129,5 @@ def parse_note(text: str) -> ParsedNote:
         body=body,
         links=_extract_links(scannable),
         tags=_extract_tags(scannable, fm),
-        aliases=_as_list(fm.get("aliases")) + _as_list(fm.get("alias")),
+        aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),
     )
