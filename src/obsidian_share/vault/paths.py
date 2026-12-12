@@ -11,7 +11,13 @@ import unicodedata
 from pathlib import Path
 
 BLOCKED_SEGMENTS = frozenset({".git", ".obsidian", ".trash"})
+_BLOCKED_FOLDED = frozenset(name.casefold() for name in BLOCKED_SEGMENTS)
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
+def is_blocked_segment(name: str) -> bool:
+    """Case-insensitive: on APFS/NTFS ``.GIT`` is the real ``.git`` directory."""
+    return name.casefold() in _BLOCKED_FOLDED
 
 
 class PathError(ValueError):
@@ -32,7 +38,7 @@ def normalize_rel(raw: str) -> str:
             continue
         if segment == "..":
             raise PathError("path traversal is not allowed")
-        if segment in BLOCKED_SEGMENTS:
+        if is_blocked_segment(segment):
             raise PathError("access to this location is not allowed")
         parts.append(segment)
     if not parts:

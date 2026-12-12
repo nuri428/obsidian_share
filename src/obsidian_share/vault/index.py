@@ -17,21 +17,23 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import logging
 import threading
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
 from obsidian_share.vault.parser import ParsedNote, parse_note
-from obsidian_share.vault.paths import PathError, ensure_note_path, normalize_rel
+from obsidian_share.vault.paths import PathError, ensure_note_path
 from obsidian_share.vault.snippet import make_snippet
 from obsidian_share.vault.visibility import PublishRules, Visibility, evaluate, glob_match
 from obsidian_share.vault.walk import SafeRead, iter_vault_files, read_regular_file
 
 MAX_NOTE_BYTES = 2_000_000
+log = logging.getLogger(__name__)
 _VERSIONS = itertools.count(1)
 
 
@@ -64,6 +66,16 @@ def _depth_key(path: str) -> tuple[int, str]:
     return (path.count("/"), path)
 
 
+def visibility_of(
+    rel: str, parsed: ParsedNote, rules: PublishRules, readonly_reason: str | None
+) -> Visibility:
+    """Fail closed: a note we could not read faithfully (oversize / not UTF-8) is never public,
+    because its frontmatter (e.g. ``publish: false``) may be exactly what we failed to see."""
+    if readonly_reason:
+        return Visibility(False, f"unreadable: {readonly_reason}")
+    return evaluate(rel, parsed, rules)
+
+
 def make_record(rel: str, read: SafeRead, rules: PublishRules) -> NoteRecord:
     """Build a record from raw bytes; oversize and undecodable files are flagged read-only."""
     reason: str | None = None
@@ -76,18 +88,28 @@ def make_record(rel: str, read: SafeRead, rules: PublishRules) -> NoteRecord:
             text = read.data.decode("utf-8")
         except UnicodeDecodeError:
             text, reason = read.data.decode("utf-8", errors="replace"), "undecodable"
-    parsed = parse_note(text.removeprefix("﻿"))
+    # ``text`` keeps a leading BOM (it mirrors the file); ``parsed`` is built from BOM-less text.
+    parsed = parse_note(text.removeprefix("\ufeff"))
     return NoteRecord(
         path=rel,
         title=parsed.title(PurePosixPath(rel).stem),
         text=text,
         parsed=parsed,
-        visibility=evaluate(rel, parsed, rules),
+        visibility=visibility_of(rel, parsed, rules, reason),
         sha=sha,
         mtime=read.mtime,
         size=read.size,
         readonly_reason=reason,
     )
+
+
+def _note_rel(raw: str) -> str | None:
+    """Normalised note path, or None (logged) for anything that is not a safe .md path."""
+    try:
+        return ensure_note_path(raw)
+    except PathError:
+        log.debug("ignoring non-note or unsafe path %r", raw)
+        return None
 
 
 @dataclass(frozen=True, eq=False)
@@ -98,13 +120,14 @@ class IndexSnapshot:
     notes: Mapping[str, NoteRecord]
     assets: frozenset[str]
     version: int
-    _memo: dict[Any, Any] = field(default_factory=dict, repr=False)
+    _memo: dict[Hashable, Any] = field(default_factory=dict, init=False, repr=False)
 
-    def _cached(self, key: Any, factory: Callable[[], Any]) -> Any:
+    def _cached[T](self, key: Hashable, factory: Callable[[], T]) -> T:
         # Values are pure functions of this immutable snapshot, so a racing duplicate
         # computation is harmless and never stale.
         try:
-            return self._memo[key]
+            cached: T = self._memo[key]
+            return cached
         except KeyError:
             value = self._memo[key] = factory()
             return value
@@ -124,12 +147,16 @@ class IndexSnapshot:
         return list(self._cached(("records", public_only), build))
 
     def public_fingerprint(self) -> str:
-        """Hash of everything anonymous visitors can see; unaffected by private-note edits."""
+        """Hash of everything anonymous visitors can see (public notes, the attachments they
+        can embed, and the rules that shape rendering); unaffected by private-note edits."""
 
         def build() -> str:
             digest = hashlib.sha1(usedforsecurity=False)
+            digest.update(repr(self.rules).encode())
             for rec in self.records(public_only=True):
                 digest.update(f"{rec.path}\0{rec.sha}\0".encode())
+            for asset in sorted(self.public_assets()):
+                digest.update(f"asset:{asset}\0".encode())
             return digest.hexdigest()
 
         return str(self._cached("fingerprint", build))
@@ -149,7 +176,7 @@ class IndexSnapshot:
                 by_alias={k: tuple(sorted(v, key=_depth_key)) for k, v in aliases.items()},
             )
 
-        return self._cached("tables", build)  # type: ignore[no-any-return]
+        return self._cached("tables", build)
 
     def _is_public(self, path: str) -> bool:
         rec = self.notes.get(path)
@@ -199,7 +226,7 @@ class IndexSnapshot:
                     back.setdefault(target, []).append(path)
             return out, {k: tuple(v) for k, v in back.items()}
 
-        return self._cached(("links", public_only), build)  # type: ignore[no-any-return]
+        return self._cached(("links", public_only), build)
 
     def outlinks(self, path: str) -> list[str]:
         return list(self._link_maps(False)[0].get(path, ()))
@@ -221,7 +248,7 @@ class IndexSnapshot:
                 by_name[asset.rsplit("/", 1)[-1].lower()] = asset
             return by_name
 
-        return self._cached("asset-names", build).get(wanted.lower())  # type: ignore[no-any-return]
+        return self._cached("asset-names", build).get(wanted.lower())
 
     def public_assets(self) -> frozenset[str]:
         """Attachments embedded by a public note and not excluded by the publish rules."""
@@ -235,12 +262,12 @@ class IndexSnapshot:
                         found.add(asset)
             return frozenset(found)
 
-        return self._cached("public-assets", build)  # type: ignore[no-any-return]
+        return self._cached("public-assets", build)
 
     # ---- graph -------------------------------------------------------------------
     def graph(self, *, public_only: bool) -> dict[str, list[dict[str, Any]]]:
         """Cached per snapshot; callers must treat the result as read-only."""
-        return self._cached(("graph", public_only), lambda: self._build_graph(public_only))  # type: ignore[no-any-return]
+        return self._cached(("graph", public_only), lambda: self._build_graph(public_only))
 
     def _build_graph(self, public_only: bool) -> dict[str, list[dict[str, Any]]]:
         records = self.records(public_only=public_only)
@@ -363,7 +390,7 @@ class VaultIndex:
 
     def __init__(self, root: Path, rules: PublishRules) -> None:
         self.root = root
-        self._write_lock = threading.RLock()
+        self._write_lock: threading.RLock = threading.RLock()
         self._snapshot = IndexSnapshot(
             rules=rules,
             notes=MappingProxyType({}),
@@ -402,58 +429,101 @@ class VaultIndex:
     @classmethod
     def build(cls, root: Path, rules: PublishRules) -> VaultIndex:
         index = cls(root, rules)
-        notes: dict[str, NoteRecord] = {}
-        assets: set[str] = set()
-        for _file, rel in iter_vault_files(root):
-            if not rel.lower().endswith(".md"):
-                assets.add(rel)
-            elif (read := read_regular_file(root, rel, max_bytes=MAX_NOTE_BYTES)) is not None:
-                notes[rel] = make_record(rel, read, rules)
-        index._publish(notes=notes, assets=frozenset(assets))
+        index.rebuild()
         return index
 
-    def update_files(self, rels: Iterable[str]) -> None:
-        """Re-read the given notes from disk and publish ONE new snapshot for the batch."""
-        checked = [ensure_note_path(rel) for rel in rels]
+    @property
+    def write_lock(self) -> threading.RLock:
+        """Hold this around read-check-write sequences (e.g. an MCP write's sha check, disk
+        write and index update) so no other writer can interleave."""
+        return self._write_lock
+
+    def _scan(self, rules: PublishRules) -> tuple[dict[str, NoteRecord], frozenset[str]]:
+        notes: dict[str, NoteRecord] = {}
+        assets: set[str] = set()
+        for _file, rel in iter_vault_files(self.root):
+            if not rel.lower().endswith(".md"):
+                assets.add(rel)
+                continue
+            try:
+                read = read_regular_file(self.root, rel, max_bytes=MAX_NOTE_BYTES)
+            except PermissionError:
+                log.warning("skipping unreadable note %s (permission denied)", rel)
+                continue
+            if read is not None:
+                notes[rel] = make_record(rel, read, rules)
+        return notes, frozenset(assets)
+
+    def rebuild(self) -> None:
+        """Re-scan the whole vault and publish ONE snapshot (used at start and after a pull)."""
+        with self._write_lock:
+            notes, assets = self._scan(self._snapshot.rules)
+            self._publish(notes=notes, assets=assets)
+
+    def apply(
+        self,
+        changed: Iterable[str] = (),
+        removed: Iterable[str] = (),
+        *,
+        rules: PublishRules | None = None,
+        rescan_assets: bool = False,
+    ) -> None:
+        """Apply a batch (what a git pull or an MCP write produces) as ONE new snapshot.
+
+        Non-note and unsafe paths are skipped, so a raw ``git diff --name-only`` list can be
+        passed straight in. A transient I/O error keeps that note's previous record instead of
+        silently dropping it from the index.
+        """
         with self._write_lock:
             current = self._snapshot
+            active = rules if rules is not None else current.rules
             notes = dict(current.notes)
-            for rel in checked:
-                read = read_regular_file(self.root, rel, max_bytes=MAX_NOTE_BYTES)
+            if rules is not None:
+                notes = {
+                    path: replace(
+                        rec, visibility=visibility_of(path, rec.parsed, rules, rec.readonly_reason)
+                    )
+                    for path, rec in notes.items()
+                }
+            for raw in removed:
+                if (rel := _note_rel(raw)) is not None:
+                    notes.pop(rel, None)
+            for raw in changed:
+                if (rel := _note_rel(raw)) is None:
+                    continue
+                try:
+                    read = read_regular_file(self.root, rel, max_bytes=MAX_NOTE_BYTES)
+                except OSError as exc:
+                    log.warning("keeping previous record of %s: %s", rel, exc)
+                    continue
                 if read is None:
                     notes.pop(rel, None)
                 else:
-                    notes[rel] = make_record(rel, read, current.rules)
-            self._publish(notes=notes)
+                    notes[rel] = make_record(rel, read, active)
+            assets = self._scan_assets() if rescan_assets else None
+            self._publish(notes=notes, assets=assets, rules=rules)
+
+    def _scan_assets(self) -> frozenset[str]:
+        return frozenset(
+            rel for _file, rel in iter_vault_files(self.root) if not rel.lower().endswith(".md")
+        )
+
+    def update_files(self, rels: Iterable[str]) -> None:
+        """Strict variant of ``apply``: unsafe or non-note paths raise PathError."""
+        self.apply(changed=[ensure_note_path(rel) for rel in rels])
 
     def update_file(self, rel: str) -> None:
         self.update_files([rel])
 
     def remove_file(self, rel: str) -> None:
-        try:
-            rel = normalize_rel(rel)
-        except PathError:
-            return
-        with self._write_lock:
-            notes = dict(self._snapshot.notes)
-            notes.pop(rel, None)
-            self._publish(notes=notes)
+        self.apply(removed=[rel])
 
     def set_rules(self, rules: PublishRules) -> None:
-        with self._write_lock:
-            notes = {
-                path: replace(rec, visibility=evaluate(path, rec.parsed, rules))
-                for path, rec in self._snapshot.notes.items()
-            }
-            self._publish(notes=notes, rules=rules)
+        self.apply(rules=rules)
 
     def refresh_assets(self) -> None:
-        """Re-scan non-note files (cheap; called after pulls or attachment writes)."""
-        found = frozenset(
-            rel for _file, rel in iter_vault_files(self.root) if not rel.lower().endswith(".md")
-        )
-        with self._write_lock:
-            self._publish(assets=found)
+        """Re-scan non-note files (called after pulls or attachment writes)."""
+        self.apply(rescan_assets=True)
 
     # ---- convenience reads (each call uses the then-current snapshot) -------------
     def paths(self) -> list[str]:

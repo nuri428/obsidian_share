@@ -23,7 +23,7 @@ from obsidian_share.render.markdown import IMAGE_EXTENSIONS, RenderResult, rende
 from obsidian_share.vault.index import IndexSnapshot, NoteRecord
 from obsidian_share.vault.paths import PathError, normalize_rel
 from obsidian_share.vault.walk import read_regular_file
-from obsidian_share.web.site import SiteProvider, VaultView
+from obsidian_share.web.site import SiteProvider, SiteSettings, VaultView
 from obsidian_share.web.viewmodels import TreeNode, display_tags, note_meta, public_tree
 
 APP_VERSION = "1"
@@ -124,7 +124,9 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
     def listed_vaults() -> list[VaultView]:
         return [v for v in provider.vaults() if v.index.snapshot().records(public_only=True)]
 
-    def page(request: Request, name: str, scope: _Scope | None, **extra: Any) -> Response:
+    def page(
+        request: Request, name: str, scope: _Scope | None, site: SiteSettings, **extra: Any
+    ) -> Response:
         tree = None
         if scope is not None:
             tree = trees.get_or_create(
@@ -132,7 +134,7 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
                 lambda: public_tree(scope.snap),
             )
         base = {
-            "site": provider.site(),
+            "site": site,
             "prefix": _prefix(request),
             "vault": scope.vault if scope else None,
             "vaults": listed_vaults(),
@@ -143,17 +145,18 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
 
     def home(request: Request) -> Response:
         if provider.multi_vault and _slug(request) is None:
-            return page(request, "vaults.html", None)
+            return page(request, "vaults.html", None, provider.site())
         scope = scope_of(request)
         count = len(scope.snap.records(public_only=True))
-        return page(request, "index.html", scope, note_count=count)
+        return page(request, "index.html", scope, provider.site(), note_count=count)
 
     def note(request: Request, path: str) -> Response:
         scope = scope_of(request)
         snap, prefix = scope.snap, scope.prefix
         record = _public_record(snap, path)
         fingerprint = snap.public_fingerprint()
-        etag = make_etag(fingerprint, record.path, prefix, repr(provider.site()), APP_VERSION)
+        site = provider.site()  # read once: the ETag and the page must describe the same settings
+        etag = make_etag(fingerprint, record.path, prefix, repr(site), APP_VERSION)
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
 
@@ -172,6 +175,7 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
             request,
             "note.html",
             scope,
+            site,
             record=record,
             html=result.html,
             toc=result.toc,
@@ -227,14 +231,19 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
             raise _not_found() from None
         if not rel.lower().endswith(IMAGE_EXTENSIONS) or rel not in scope.snap.public_assets():
             raise _not_found()
+        root = scope.vault.index.root
         # Read through dir-relative O_NOFOLLOW fds: no symlink swap can redirect this read.
-        read = read_regular_file(scope.vault.index.root, rel, max_bytes=ASSET_MAX_BYTES)
-        if read is None or read.oversize:
+        # Conditional requests only need size + mtime, so the body is read only on a miss.
+        meta = read_regular_file(root, rel, max_bytes=ASSET_MAX_BYTES, read_data=False)
+        if meta is None or meta.oversize:
             raise _not_found()
-        etag = make_etag("asset", rel, hashlib.sha1(read.data, usedforsecurity=False).hexdigest())
+        etag = make_etag("asset", rel, str(meta.size), str(int(meta.mtime * 1_000_000)))
         headers = {"ETag": etag, "Cache-Control": "no-cache", "Content-Disposition": "inline"}
         if _etag_matches(request, etag):
             return Response(status_code=304, headers=headers)
+        read = read_regular_file(root, rel, max_bytes=ASSET_MAX_BYTES)
+        if read is None or read.oversize:
+            raise _not_found()
         media_type = mimetypes.guess_type(rel)[0] or "application/octet-stream"
         if media_type == "image/svg+xml":
             headers["Content-Security-Policy"] = SVG_CSP

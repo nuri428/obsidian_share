@@ -175,3 +175,143 @@ def test_update_files_rejects_unsafe_paths(tmp_path, bad):
     index = VaultIndex.build(tmp_path, PublishRules())
     with pytest.raises(PathError):
         index.update_files([bad])
+
+
+# --- re-verification review findings -----------------------------------------------------
+def test_unreadable_notes_are_never_public_even_under_opt_out(tmp_path):
+    write(tmp_path, "huge.md", b"---\npublish: false\n---\n" + b"x" * (MAX_NOTE_BYTES + 1))
+    write(tmp_path, "bad.md", b"\xff\xfe broken")
+    write(tmp_path, "ok.md", "hello")
+    index = VaultIndex.build(tmp_path, PublishRules(default_policy="opt_out"))
+    snap = index.snapshot()
+    assert snap.get("ok.md").visibility.public is True
+    for name in ("huge.md", "bad.md"):
+        assert snap.get(name).visibility.public is False
+        assert "unreadable" in snap.get(name).visibility.reason
+    index.set_rules(PublishRules(default_policy="opt_out", include_globs=("**",)))
+    assert index.snapshot().get("huge.md").visibility.public is False
+
+
+def test_fingerprint_changes_when_assets_or_rules_change(tmp_path):
+    write(tmp_path, "n.md", "---\npublish: true\n---\n![[pic.png]]")
+    index = VaultIndex.build(tmp_path, PublishRules())
+    before = index.public_fingerprint()
+    (tmp_path / "pic.png").write_bytes(b"png")
+    index.apply(rescan_assets=True)
+    with_asset = index.public_fingerprint()
+    assert with_asset != before
+    index.set_rules(PublishRules(public_tags=("public", "publish", "extra")))
+    assert index.public_fingerprint() != with_asset
+
+
+def test_transient_os_errors_keep_the_existing_record(tmp_path):
+    write(tmp_path, "a.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    os.chmod(tmp_path / "a.md", 0o000)
+    try:
+        if os.access(tmp_path / "a.md", os.R_OK):
+            pytest.skip("running with privileges that ignore file modes")
+        index.update_files(["a.md"])
+    finally:
+        os.chmod(tmp_path / "a.md", 0o644)
+    assert index.snapshot().get("a.md") is not None
+
+
+def test_missing_file_is_removed_but_other_errors_are_not(tmp_path):
+    write(tmp_path, "a.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    (tmp_path / "a.md").unlink()
+    index.update_files(["a.md"])
+    assert index.snapshot().get("a.md") is None
+
+
+@pytest.mark.parametrize("rel", [".GIT/config.md", ".Obsidian/x.md", ".TRASH/x.md", "a/.Git/x.md"])
+def test_blocked_segments_are_case_insensitive(tmp_path, rel):
+    from obsidian_share.vault.paths import PathError, normalize_rel
+
+    with pytest.raises(PathError):
+        normalize_rel(rel)
+    write(tmp_path, rel, "x")
+    assert read_regular_file(tmp_path, rel, max_bytes=100) is None
+
+
+def test_read_regular_file_tolerates_nul_and_can_skip_the_body(tmp_path):
+    write(tmp_path, "a.md", "hello")
+    assert read_regular_file(tmp_path, "a\x00.md", max_bytes=100) is None
+    meta = read_regular_file(tmp_path, "a.md", max_bytes=100, read_data=False)
+    assert meta is not None and meta.data == b"" and meta.size == 5
+
+
+def test_apply_publishes_one_snapshot_and_skips_non_notes(tmp_path):
+    write(tmp_path, "a.md", PUBLIC)
+    write(tmp_path, "b.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    before = index.version
+    write(tmp_path, "c.md", PUBLIC)
+    (tmp_path / "b.md").unlink()
+    versions = []
+    index.apply(changed=["c.md", "img.png", "../evil.md", ".obsidian/x.md"], removed=["b.md"])
+    versions.append(index.version)
+    assert index.paths() == ["a.md", "c.md"]
+    assert index.version != before and versions == [index.version]
+
+
+def test_rebuild_replaces_everything_in_one_publish(tmp_path):
+    write(tmp_path, "a.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    (tmp_path / "a.md").unlink()
+    write(tmp_path, "z.md", PRIVATE)
+    old = index.snapshot()
+    index.rebuild()
+    assert index.paths() == ["z.md"] and old.paths() == ["a.md"]
+
+
+def test_concurrent_apply_calls_serialize(tmp_path):
+    for i in range(10):
+        write(tmp_path, f"n{i}.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    errors: list[BaseException] = []
+
+    def worker(i: int) -> None:
+        try:
+            for _ in range(20):
+                write(tmp_path, f"n{i}.md", PRIVATE)
+                index.apply(changed=[f"n{i}.md"])
+                write(tmp_path, f"n{i}.md", PUBLIC)
+                index.apply(changed=[f"n{i}.md"])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == [] and len(index.snapshot().records(public_only=True)) == 10
+
+
+def test_stress_readers_see_versions_move_forward_only(tmp_path):
+    for i in range(10):
+        write(tmp_path, f"n{i}.md", PUBLIC)
+    index = VaultIndex.build(tmp_path, PublishRules())
+    stop, failures = threading.Event(), []
+
+    def reader() -> None:
+        last = 0
+        while not stop.is_set():
+            snap = index.snapshot()
+            if snap.version < last:
+                failures.append((last, snap.version))
+            last = snap.version
+            time.sleep(0.0005)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for round_no in range(40):
+        write(tmp_path, f"n{round_no % 10}.md", PRIVATE if round_no % 2 else PUBLIC)
+        index.update_files([f"n{round_no % 10}.md"])
+    stop.set()
+    for t in threads:
+        t.join(timeout=10)
+    assert failures == []

@@ -161,3 +161,29 @@ def test_slug_vault_without_public_notes_looks_like_an_unknown_vault(tmp_path):
     assert hidden.text.replace("priv", "x") == unknown.text.replace("nope", "x")
     listing = client.get("/").text
     assert "/v/pub/" in listing and "/v/priv/" not in listing and "Priv" not in listing
+
+
+def test_note_etag_changes_when_an_embedded_asset_appears(tmp_path):
+    write(tmp_path, "n.md", "---\npublish: true\n---\n![[pic.png]]")
+    index = VaultIndex.build(tmp_path, PublishRules())
+    provider = StaticSiteProvider(
+        vaults={"main": VaultView(slug="main", name="Main", index=index)},
+        default_slug="main",
+        site=SiteSettings(),
+    )
+    client = TestClient(create_app(provider))
+    first = client.get("/n/n")
+    assert "<img" not in first.text
+    (tmp_path / "pic.png").write_bytes(b"png")
+    index.apply(rescan_assets=True)
+    second = client.get("/n/n", headers={"If-None-Match": first.headers["etag"]})
+    assert second.status_code == 200 and "<img" in second.text
+
+
+def test_asset_304_does_not_need_the_file_body(tmp_path):
+    (tmp_path / "pic.png").write_bytes(b"x" * 1000)
+    write(tmp_path, "n.md", "---\npublish: true\n---\n![[pic.png]]")
+    client = _client_for({"main": tmp_path})
+    first = client.get("/assets/pic.png")
+    (tmp_path / "pic.png").write_bytes(b"y" * 1000)  # same size, new content and mtime
+    assert client.get("/assets/pic.png", headers={"If-None-Match": first.headers["etag"]}).status_code == 200
