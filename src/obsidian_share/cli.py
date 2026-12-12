@@ -1,7 +1,10 @@
 """Command line entry point.
 
-``serve`` runs the public site against a local vault directory. The DB-backed multi-vault
-service (admin console, MCP) is wired in later stages.
+``serve`` runs the public site against a local vault directory. Without ``--sync`` it only reads
+the directory (no git is ever executed). With ``--sync`` the vault is loaded through the
+``VaultRegistry``: an existing clone is adopted in place and pulled/pushed in the background,
+subject to every safety check (a hostile or unsyncable repo is served read-only instead).
+The DB-backed multi-vault service (admin console, MCP) is wired in later stages.
 """
 
 from __future__ import annotations
@@ -11,9 +14,15 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+from obsidian_share.sync.gitcmd import GitRunner
+from obsidian_share.sync.settings import SYNC_OWNERS, SyncSettings
+from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
+from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.visibility import DefaultPolicy, PublishRules
+from obsidian_share.web.registry_site import RegistrySiteProvider
 from obsidian_share.web.site import SiteSettings, StaticSiteProvider, VaultView
 
 
@@ -28,31 +37,83 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--title", default="Obsidian Share")
     serve.add_argument("--preset", default="obsidian")
     serve.add_argument("--accent", default="#7c3aed")
+    serve.add_argument("--sync", action="store_true", help="adopt the vault's git clone and sync it in the background")
+    serve.add_argument("--branch", default="main")
+    serve.add_argument("--sync-owner", choices=SYNC_OWNERS, default="server")
+    serve.add_argument("--pull-interval", type=float, default=60.0)
+    serve.add_argument("--data-dir", default="./data", help="where git homes and clones live (with --sync)")
+    serve.add_argument(
+        "--insecure-allow-local-remotes",
+        action="store_true",
+        help="DEVELOPMENT ONLY: allow file:// and local-path remotes (disables the https/ssh-only policy)",
+    )
     return parser
 
 
-def build_provider(args: argparse.Namespace) -> StaticSiteProvider:
+def _site(args: argparse.Namespace) -> SiteSettings:
+    return SiteSettings(site_title=args.title, preset=args.preset, accent_color=args.accent)
+
+
+def _vault_root(args: argparse.Namespace) -> Path:
     root = Path(args.vault).expanduser().resolve()
     if not root.is_dir():
         raise SystemExit(f"vault directory not found: {root}")
+    return root
+
+
+def build_provider(args: argparse.Namespace) -> StaticSiteProvider:
+    """Read-only serving of a directory: no git, no background work."""
+    root = _vault_root(args)
     policy: DefaultPolicy = args.policy
     index = VaultIndex.build(root, PublishRules(default_policy=policy))
     return StaticSiteProvider(
         vaults={"main": VaultView(slug="main", name=root.name, index=index)},
         default_slug="main",
-        site=SiteSettings(site_title=args.title, preset=args.preset, accent_color=args.accent),
+        site=_site(args),
     )
+
+
+def build_registry(args: argparse.Namespace) -> tuple[VaultRegistry, RegistrySiteProvider]:
+    """Sync mode: the vault goes through the same safety checks the production service uses."""
+    root = _vault_root(args)
+    policy: DefaultPolicy = args.policy
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    extra: dict[str, Any] = {}
+    if args.insecure_allow_local_remotes:
+        sys.stderr.write("WARNING: local/file git remotes are allowed (development only)\n")
+        extra = {
+            "runner_factory": lambda slug: GitRunner(home=data_dir / "git" / slug, allowed_protocols="file:https:ssh"),
+            "url_validator": lambda url: url,
+        }
+    registry = VaultRegistry(data_dir=data_dir, allowed_roots=[root.parent], **extra)
+    config = VaultConfig(
+        slug="main",
+        name=root.name,
+        source_type="local",
+        local_path=root,
+        branch=args.branch,
+        rules=PublishRules(default_policy=policy),
+        sync=SyncSettings(sync_owner=args.sync_owner, pull_interval=args.pull_interval),
+    )
+    runtime = registry.add_blocking(config)
+    if runtime.read_only_reason:
+        sys.stderr.write(f"note: serving read-only, sync disabled: {runtime.read_only_reason}\n")
+    return registry, RegistrySiteProvider(registry, lambda: _site(args))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    if args.command == "serve":
-        if not args.vault:
-            raise SystemExit("--vault or $VAULT_PATH is required")
-        import uvicorn
+    if args.command != "serve":
+        sys.exit(2)
+    if not args.vault:
+        raise SystemExit("--vault or $VAULT_PATH is required")
+    import uvicorn
 
-        from obsidian_share.app import create_app
+    from obsidian_share.app import create_app
 
-        uvicorn.run(create_app(build_provider(args)), host=args.host, port=args.port)
-        return
-    sys.exit(2)
+    if args.sync:
+        registry, provider = build_registry(args)
+        app = create_app(provider, lifespan_hooks=registry)
+    else:
+        app = create_app(build_provider(args))
+    uvicorn.run(app, host=args.host, port=args.port)

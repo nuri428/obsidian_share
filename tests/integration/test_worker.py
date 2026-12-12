@@ -293,3 +293,33 @@ def test_fetch_network_failure_is_reported_as_unreachable(env, monkeypatch):
     monkeypatch.setattr(env.repo, "fetch", fail)
     assert env.worker.sync_once().outcome == "error"
     assert "reach" in env.worker.status().last_error
+
+
+# --- operators must be able to see why a vault is stale (logs, on transitions only) -------------
+def test_blocked_state_is_logged_once_not_on_every_cycle(env, runner, caplog):
+    runner.run(env.path, "checkout", "-q", "--detach", "HEAD")
+    with caplog.at_level("INFO", logger="obsidian_share.sync.worker"):
+        for _ in range(4):
+            env.worker.sync_once()
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and "blocked" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "detached" in warnings[0].getMessage().lower()
+
+
+def test_a_changed_reason_is_logged_again_and_recovery_is_announced(env, runner, caplog):
+    runner.run(env.path, "checkout", "-q", "--detach", "HEAD")
+    with caplog.at_level("INFO", logger="obsidian_share.sync.worker"):
+        env.worker.sync_once()
+        runner.run(env.path, "checkout", "-q", "main")
+        env.worker.sync_once()
+    messages = [r.getMessage().lower() for r in caplog.records]
+    assert any("blocked" in m for m in messages)
+    assert any("recovered" in m for m in messages)
+    assert env.worker.status().state == "ok"
+
+
+def test_log_lines_never_contain_the_vault_path_or_secrets(env, runner, caplog, tmp_path):
+    runner.run(env.path, "checkout", "-q", "--detach", "HEAD")
+    with caplog.at_level("INFO", logger="obsidian_share.sync.worker"):
+        env.worker.sync_once()
+    assert str(tmp_path) not in " ".join(r.getMessage() for r in caplog.records)

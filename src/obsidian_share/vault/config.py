@@ -1,0 +1,39 @@
+"""Static configuration of one vault (what the admin console will persist in the DB)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from obsidian_share.core.slug import validate_slug
+from obsidian_share.sync.repo import validate_branch
+from obsidian_share.sync.settings import SyncSettings
+from obsidian_share.vault.visibility import PublishRules
+
+SOURCE_TYPES = ("local", "clone")
+
+
+@dataclass(frozen=True)
+class VaultConfig:
+    slug: str
+    name: str
+    source_type: str = "local"  # local: adopt an existing directory; clone: clone git_url
+    local_path: Path | None = None
+    git_url: str | None = None
+    branch: str = "main"
+    remote: str = "origin"
+    enabled: bool = True
+    auto_sync: bool = True  # False: commits still work, but no background loop runs
+    rules: PublishRules = field(default_factory=PublishRules)
+    sync: SyncSettings = field(default_factory=SyncSettings)
+    credential_db_value: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        validate_slug(self.slug)
+        validate_branch(self.branch)
+        if self.source_type not in SOURCE_TYPES:
+            raise ValueError(f"source_type must be one of {SOURCE_TYPES}")
+        if self.source_type == "local" and self.local_path is None:
+            raise ValueError("a local vault needs local_path")
+        if self.source_type == "clone" and not self.git_url:
+            raise ValueError("a cloned vault needs git_url")

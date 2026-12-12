@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request
@@ -30,8 +33,28 @@ SECURITY_HEADERS = {
 }
 
 
-def create_app(provider: SiteProvider) -> FastAPI:
-    app = FastAPI(title="obsidian-share", docs_url=None, redoc_url=None, openapi_url=None)
+class LifespanHooks(Protocol):
+    """Anything with async start/stop, e.g. a VaultRegistry (starts/stops the sync loops)."""
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+
+def create_app(provider: SiteProvider, *, lifespan_hooks: LifespanHooks | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if lifespan_hooks is not None:
+            await lifespan_hooks.start()
+        try:
+            yield
+        finally:
+            if lifespan_hooks is not None:
+                await lifespan_hooks.stop()
+
+    app = FastAPI(
+        title="obsidian-share", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
+    )
     templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
     templates.env.filters["urlencode_path"] = lambda value: quote(str(value), safe="/")
 

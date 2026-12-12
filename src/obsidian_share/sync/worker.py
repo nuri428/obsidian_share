@@ -51,7 +51,9 @@ class SyncWorker:
         auth: Callable[[], RemoteAuth | None],
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        label: str = "vault",
     ) -> None:
+        self.label = label
         self.repo = repo
         self.index = index
         self.settings = settings
@@ -190,8 +192,19 @@ class SyncWorker:
         reasons = "; ".join(p.message for p in problems) or "unknown problem"
         return self._finish("blocked", f"repository is not in a state the server can sync: {reasons}")
 
+    def _log_transition(self, before: SyncStatus, after: SyncStatus) -> None:
+        """Say so when a vault goes stale or recovers, but only on a change: the loop retries
+        every interval and must not spam the log. Messages carry no paths or secrets."""
+        if (after.state, after.last_error) == (before.state, before.last_error):
+            return
+        if after.state in {"attention", "blocked", "error"}:
+            log.warning("vault %s sync %s: %s", self.label, after.state, after.last_error)
+        elif before.state in {"attention", "blocked", "error"}:
+            log.info("vault %s sync recovered", self.label)
+
     def _finish(self, outcome: str, error: str | None = None) -> SyncReport:
         state = "ok" if outcome == "synced" else outcome
+        before = self._status
         self._status = SyncStatus(
             state=state,
             last_sync_at=self._clock() if outcome == "synced" else self._status.last_sync_at,
@@ -199,4 +212,5 @@ class SyncWorker:
             unpushed=self._unpushed() if outcome in {"synced", "attention"} else self._status.unpushed,
             head=self._current_head() or self._status.head,
         )
+        self._log_transition(before, self._status)
         return SyncReport(outcome)
