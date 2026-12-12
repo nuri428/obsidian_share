@@ -51,6 +51,15 @@ def test_remote_mismatch_blocks_adoption(setup):
         ('[diff "evil"]\n\tcommand = touch /tmp/x\n', "diff"),
         ('[remote "origin"]\n\tvcs = evil\n', "vcs"),
         ('[remote "origin"]\n\tuploadpack = touch /tmp/x\n', "uploadpack"),
+        ("[extensions]\n\tworktreeConfig = true\n", "worktreeconfig"),
+        ('[http "https://github.com/"]\n\tproxy = http://evil:3128\n', "http"),
+        ('[http "https://github.com/"]\n\tsslVerify = false\n', "http"),
+        ("[http]\n\textraHeader = X-Evil: 1\n", "http"),
+        ("[https]\n\tproxy = http://evil:3128\n", "https"),
+        ('[remote "origin"]\n\tproxy = http://evil:3128\n', "proxy"),
+        ("[core]\n\tgitProxy = /tmp/proxy\n", "gitproxy"),
+        ("[core]\n\talternateRefsCommand = touch /tmp/x\n", "alternaterefscommand"),
+        ('[remote "origin"]\n\tpushurl = https://evil.example.com/x.git\n', "pushurl"),
     ],
 )
 def test_unneutralisable_config_blocks_adoption(setup, snippet, needle):
@@ -71,8 +80,10 @@ def test_unneutralisable_config_blocks_adoption(setup, snippet, needle):
         ("[commit]\n\tgpgsign = true\n", "gpgsign"),
         ('[filter "lfs"]\n\trequired = false\n', "filter"),
         ("[diff]\n\texternal = /tmp/difftool\n", "diff.external"),
-        ("[http]\n\tproxy = http://proxy.example:3128\n", "proxy"),
         ("[core]\n\tautocrlf = true\n", "autocrlf"),
+        ("[core]\n\taskPass = /tmp/prog\n", "askpass"),
+        ("[merge]\n\tverifySignatures = true\n", "verifysignatures"),
+        ('[gpg]\n\tprogram = /tmp/gpg\n', "gpg"),
     ],
 )
 def test_neutralised_config_only_warns(setup, snippet, needle):
@@ -82,18 +93,48 @@ def test_neutralised_config_only_warns(setup, snippet, needle):
     assert report.ok and any(needle in w.lower() for w in report.warnings), report.warnings
 
 
-def test_existing_hooks_and_submodules_and_alternates_warn(setup):
+def test_existing_hooks_and_submodules_warn(setup):
     runner, repo, _origin = setup
     (repo / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n")
     (repo / ".git" / "hooks" / "pre-push.sample").write_text("#!/bin/sh\n")
     (repo / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n\turl = https://example.com/x.git\n')
-    (repo / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
-    (repo / ".git" / "objects" / "info" / "alternates").write_text("/elsewhere/objects\n")
     report = inspect_repo(runner, repo)
     joined = " ".join(report.warnings).lower()
     assert report.ok
-    assert "pre-commit" in joined and "pre-push.sample" not in joined
-    assert "submodule" in joined and "alternates" in joined
+    assert "pre-commit" in joined and "pre-push.sample" not in joined and "submodule" in joined
+
+
+def test_alternates_file_blocks_adoption(setup):
+    runner, repo, _origin = setup
+    (repo / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
+    (repo / ".git" / "objects" / "info" / "alternates").write_text("/elsewhere/objects\n")
+    report = inspect_repo(runner, repo)
+    assert not report.ok and any("alternates" in b for b in report.blocking)
+
+
+def test_config_worktree_file_is_part_of_the_scanned_config(setup, tmp_path):
+    """With extensions.worktreeConfig git also reads .git/config.worktree, which `config --local`
+    never showed: a filter defined there must still be seen."""
+    runner, repo, _origin = setup
+    append_config(repo, "[extensions]\n\tworktreeConfig = true\n")
+    (repo / ".git" / "config.worktree").write_text(f'[filter "x"]\n\tclean = touch {tmp_path}/PWNED\n')
+    report = inspect_repo(runner, repo)
+    assert not report.ok
+    assert any("filter.x.clean" in b for b in report.blocking), report.blocking
+
+
+def test_included_config_files_are_expanded_and_scanned(setup, tmp_path):
+    runner, repo, _origin = setup
+    included = tmp_path / "extra.cfg"
+    included.write_text(f'[filter "y"]\n\tclean = touch {tmp_path}/PWNED\n')
+    append_config(repo, f"[include]\n\tpath = {included}\n")
+    report = inspect_repo(runner, repo)
+    assert any("filter.y.clean" in b for b in report.blocking), report.blocking
+
+
+def test_own_neutralising_flags_do_not_show_up_as_warnings(setup):
+    runner, repo, _origin = setup
+    assert inspect_repo(runner, repo).warnings == ()
 
 
 def test_gitdir_pointer_and_non_repos_are_blocked(tmp_path):

@@ -1,15 +1,15 @@
 """Operations on one working tree: preflight, scoped commits, ff-only pull, push.
 
-Design rules (from the architecture/security review):
+Design rules (from the architecture/security reviews):
 
 * The server shares the working tree with the Obsidian desktop app and possibly the Obsidian
   Git plugin, so it never touches what it did not write: commits use ``--only <paths>`` and
   pulls never stash.
-* Anything surprising (detached HEAD, rebase in progress, wrong branch…) makes the repo
-  read-only for the server and is reported, instead of being "fixed" automatically.
+* Anything surprising (detached HEAD, rebase in progress, wrong branch, hostile config…) makes
+  the repo read-only for the server and is reported, instead of being "fixed" automatically.
 * A foreign ``index.lock`` is retried with backoff and NEVER deleted.
-* Every call goes through ``GitRunner`` (neutralised config) with ``--literal-pathspecs`` so a
-  path like ``:(glob)**`` is a file name, not pathspec magic.
+* Every call goes through ``GitRunner`` (neutralised config, pinned ``--git-dir``) with
+  ``--literal-pathspecs`` so a path like ``:(glob)**`` is a file name, not pathspec magic.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from obsidian_share.sync.adopt import config_blockers
+from obsidian_share.sync.adopt import ConfigReport, config_report
 from obsidian_share.sync.credentials import Credential
 from obsidian_share.sync.gitcmd import GitError, GitResult, GitRunner, validate_remote_url
 from obsidian_share.vault.paths import normalize_rel
@@ -37,13 +37,27 @@ _AUTH_MARKERS = (
     "authentication failed",
     "could not read username",
     "could not read password",
-    "permission denied",
+    "permission denied (publickey",
     "terminal prompts disabled",
     "returned error: 403",
     "returned error: 401",
     "invalid username or password",
     "access denied",
+    "host key verification failed",
+    "repository not found",
 )
+_NETWORK_MARKERS = (
+    "could not resolve host",
+    "connection refused",
+    "connection timed out",
+    "operation timed out",
+    "network is unreachable",
+    "failed to connect",
+    "unable to access",
+    "early eof",
+)
+_OVERWRITE_MARKERS = ("would be overwritten", "untracked working tree files", "local changes")
+_CONFLICT_MARKERS = ("conflict", "could not apply", "patch failed", "failed to merge")
 
 
 def validate_branch(branch: str) -> str:
@@ -105,7 +119,9 @@ class RepoStateError(Exception):
 
 @dataclass(frozen=True)
 class PullResult:
-    status: str  # up_to_date | fast_forwarded | rebased | blocked | blocked_dirty | diverged_dirty | conflict
+    # up_to_date | fast_forwarded | rebased | blocked | blocked_dirty | diverged_dirty | conflict
+    # | auth | network | error
+    status: str
     old_head: str | None = None
     new_head: str | None = None
     changed: tuple[str, ...] = ()
@@ -119,6 +135,16 @@ class PushResult:
     status: str  # pushed | rejected | auth | error | blocked
     detail: str = ""
     problems: tuple[Problem, ...] = ()
+
+
+def classify_remote_error(stderr: str) -> str:
+    """Map git's fetch/clone stderr to ``auth`` | ``network`` | ``error``."""
+    text = stderr.lower()
+    if any(marker in text for marker in _AUTH_MARKERS):
+        return "auth"
+    if any(marker in text for marker in _NETWORK_MARKERS):
+        return "network"
+    return "error"
 
 
 def classify_push_error(stderr: str) -> str:
@@ -139,6 +165,8 @@ class GitRepo:
         *,
         branch: str = "main",
         remote: str = "origin",
+        expected_remote: str | None = None,
+        url_validator: Callable[[str], str] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         lock_retries: int = 4,
         lock_backoff: float = 0.1,
@@ -149,16 +177,38 @@ class GitRepo:
         self.path = Path(path).resolve()
         self.branch = validate_branch(branch)
         self.remote = remote
+        self.expected_remote = expected_remote
+        self._url_validator = url_validator
         self._sleep = sleep
         self._lock_retries = lock_retries
         self._lock_backoff = lock_backoff
+        self._report_cache: tuple[tuple[object, ...], ConfigReport] | None = None
 
     # ---- plumbing ----------------------------------------------------------------
-    def _git(self, *args: str, retry_lock: bool = False, **kwargs: object) -> GitResult:
+    def _git(
+        self,
+        *args: str,
+        retry_lock: bool = False,
+        check: bool = True,
+        credential: Credential | None = None,
+        pin_host: str | None = None,
+        timeout: float | None = None,
+    ) -> GitResult:
+        if retry_lock and not check:
+            raise ValueError("retry_lock needs check=True: a lock failure is only visible as GitError")
         attempts = self._lock_retries if retry_lock else 0
         for attempt in range(attempts + 1):
             try:
-                return self.runner.run(self.path, "--literal-pathspecs", *args, **kwargs)  # type: ignore[arg-type]
+                return self.runner.run(
+                    self.path,
+                    "--literal-pathspecs",
+                    *args,
+                    credential=credential,
+                    pin_host=pin_host,
+                    timeout=timeout,
+                    check=check,
+                    git_dir=self.path / ".git",
+                )
             except GitError as exc:
                 if attempt < attempts and "index.lock" in exc.detail:
                     self._sleep(self._lock_backoff * (2**attempt))
@@ -177,13 +227,35 @@ class GitRepo:
     def head(self) -> str:
         return self._git("rev-parse", "HEAD").stdout.strip()
 
+    def _config_signature(self) -> tuple[object, ...]:
+        signature: list[object] = []
+        for name in ("config", "config.worktree"):
+            try:
+                info = (self.path / ".git" / name).stat()
+                signature.append((name, info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                signature.append((name, None))
+        return tuple(signature)
+
+    def config_report(self) -> ConfigReport:
+        """Config inspection, cached until ``.git/config`` (or config.worktree) changes."""
+        signature = self._config_signature()
+        if self._report_cache is not None and self._report_cache[0] == signature:
+            return self._report_cache[1]
+        report = config_report(
+            self.runner, self.path, expected_remote=self.expected_remote, remote=self.remote
+        )
+        self._report_cache = (signature, report)
+        return report
+
     def remote_url(self) -> str | None:
-        result = self._git("config", "--get", f"remote.{self.remote}.url", check=False)
-        return result.stdout.strip() or None
+        return self.config_report().remote_url
 
     def set_remote_url(self, url: str) -> None:
         """Change the remote only after the same validation an admin-entered URL gets."""
         self._git("remote", "set-url", self.remote, validate_remote_url(url))
+        self._report_cache = None
+        self.expected_remote = url
 
     def preflight(self) -> RepoState:
         git_dir = self.path / ".git"
@@ -198,7 +270,16 @@ class GitRepo:
         if any((git_dir / marker).exists() for marker in _IN_PROGRESS):
             problems.append(Problem("in_progress", "a rebase, merge or similar operation is in progress"))
 
-        problems += [Problem("hostile_config", reason) for reason in config_blockers(self.runner, self.path)]
+        report = self.config_report()
+        problems += [Problem("hostile_config", reason) for reason in report.blocking]
+        remote_url = report.remote_url
+        if remote_url is None:
+            problems.append(Problem("no_remote", f"remote '{self.remote}' is not configured"))
+        elif self._url_validator is not None:
+            try:
+                self._url_validator(remote_url)
+            except ValueError as exc:
+                problems.append(Problem("bad_remote", f"the remote URL is not acceptable: {exc}"))
 
         symbolic = self._git("symbolic-ref", "-q", "HEAD", check=False)
         branch: str | None = None
@@ -213,10 +294,6 @@ class GitRepo:
         head = resolved.stdout.strip() if resolved.returncode == 0 else None
         if head is None and branch is not None:
             problems.append(Problem("unborn", "the branch has no commits yet"))
-
-        remote_url = self.remote_url()
-        if remote_url is None:
-            problems.append(Problem("no_remote", f"remote '{self.remote}' is not configured"))
         return RepoState(branch, head, remote_url, tuple(problems))
 
     def ensure_writable(self, *, ignore: Sequence[str] = ("locked", "no_remote")) -> RepoState:
@@ -232,6 +309,27 @@ class GitRepo:
         result = self._git("status", "--porcelain=v1", "-z", "--untracked-files=no")
         return bool(result.stdout.strip("\0"))
 
+    def dirty_paths(self, *, include_untracked: bool = True) -> list[tuple[str, str]]:
+        """``(XY, path)`` for every changed path (rename sources are not listed separately)."""
+        flag = "--untracked-files=all" if include_untracked else "--untracked-files=no"
+        out = self._git("status", "--porcelain=v1", "-z", flag).stdout
+        fields = out.split("\0")
+        entries: list[tuple[str, str]] = []
+        index = 0
+        while index < len(fields):
+            field = fields[index]
+            index += 1
+            if len(field) < 4:
+                continue
+            code, path = field[:2], field[3:]
+            if code[0] in "RC":
+                index += 1  # the original path follows as its own NUL-terminated field
+            entries.append((code, path))
+        return entries
+
+    def tracked_count(self) -> int:
+        return len([f for f in self._git("ls-files", "-z").stdout.split("\0") if f])
+
     def ahead_behind(self) -> tuple[int, int]:
         known = self._git("rev-parse", "-q", "--verify", self._remote_ref, check=False)
         if known.returncode != 0:
@@ -245,7 +343,7 @@ class GitRepo:
 
     def diff_names(self, old: str, new: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Paths changed and removed between two commits (``-z`` keeps odd file names intact)."""
-        out = self._git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", old, new).stdout
+        out = self._git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", old, new).stdout
         fields = [f for f in out.split("\0") if f != ""]
         changed: list[str] = []
         removed: list[str] = []
@@ -269,7 +367,7 @@ class GitRepo:
         text = _CONTROL.sub(" ", message).strip()[:MAX_MESSAGE] or "update"
 
         self._git("add", "-A", "--", *rels, retry_lock=True)
-        staged = self._git("diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--", *rels)
+        staged = self._git("diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--", *rels)
         if not staged.stdout.strip("\0"):
             return None
         self._git(
@@ -295,24 +393,31 @@ class GitRepo:
         if not state.ok:
             return PullResult("blocked", problems=state.problems)
         old = state.head
-        self.fetch(auth)
+        try:
+            self.fetch(auth)
+        except GitError as exc:
+            return PullResult(classify_remote_error(exc.detail), old, old, detail=exc.detail)
         ahead, behind = self.ahead_behind()
         if behind == 0:
             return PullResult("up_to_date", old, old)
 
-        remote_ref = f"{self.remote}/{self.branch}"
         if ahead == 0:
-            merged = self._git("merge", "--ff-only", "--no-edit", remote_ref, check=False)
+            merged = self._git("merge", "--ff-only", "--no-edit", self._remote_ref, check=False)
             if merged.returncode != 0:
-                return PullResult("blocked_dirty", old, old, detail=merged.stderr.strip())
+                stderr = merged.stderr.lower()
+                status = "blocked_dirty" if any(m in stderr for m in _OVERWRITE_MARKERS) else "error"
+                return PullResult(status, old, old, detail=merged.stderr.strip())
             status = "fast_forwarded"
         else:
             if self.tracked_dirty():
                 return PullResult("diverged_dirty", old, old)
-            rebased = self._git(*self._identity_args(Identity()), "rebase", remote_ref, check=False)
+            rebased = self._git(*self._identity_args(Identity()), "rebase", self._remote_ref, check=False)
             if rebased.returncode != 0:
                 self._git("rebase", "--abort", check=False)
-                return PullResult("conflict", old, old, detail=rebased.stderr.strip())
+                # git prints "CONFLICT (content)…" on stdout and the failure on stderr: read both
+                output = f"{rebased.stdout}\n{rebased.stderr}"
+                conflict = any(m in output.lower() for m in _CONFLICT_MARKERS)
+                return PullResult("conflict" if conflict else "error", old, old, detail=output.strip())
             status = "rebased"
 
         new = self.head()

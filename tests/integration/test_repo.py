@@ -1,17 +1,16 @@
 """GitRepo against real repositories: preflight, scoped commits, ff-only pull, push, locks."""
 
-import threading
-import time
 from pathlib import Path
 
 import pytest
 
-from obsidian_share.sync.gitcmd import GitError, GitRunner
+from obsidian_share.sync.gitcmd import GitError, GitRunner, validate_remote_url
 from obsidian_share.sync.repo import (
     GitRepo,
     Identity,
     RepoStateError,
     classify_push_error,
+    classify_remote_error,
 )
 from obsidian_share.vault.paths import PathError
 from tests.integration.gitfixtures import IDENT, clone, commit_push, head, make_origin, make_runner
@@ -177,12 +176,19 @@ def test_commit_refuses_when_repo_state_is_bad(server, runner):
 
 def test_commit_retries_a_transient_index_lock_but_never_deletes_it(tmp_path, runner, origin):
     path = clone(tmp_path, runner, origin, "locked")
-    repo = GitRepo(runner, path, branch="main", sleep=time.sleep, lock_retries=6, lock_backoff=0.1)
     lock = path / ".git" / "index.lock"
     lock.write_text("")
+    naps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) == 2:  # the other git process finishes during our second back-off
+            lock.unlink()
+
+    repo = GitRepo(runner, path, branch="main", sleep=sleep, lock_retries=5, lock_backoff=0.1)
     (path / "n.md").write_text("x\n")
-    threading.Timer(0.25, lock.unlink).start()
     assert repo.commit_paths(["n.md"], "after lock") is not None
+    assert naps == [0.1, 0.2]  # exponential back-off, and it stopped retrying once it worked
 
 
 def test_commit_gives_up_on_a_stuck_lock_and_leaves_it_alone(server):
@@ -380,3 +386,112 @@ def test_config_added_after_adoption_is_caught_on_the_next_operation(tmp_path, s
     (server.path / "m.md").write_text("y\n")
     with pytest.raises(RepoStateError):
         server.commit_paths(["m.md"], "too late")
+
+
+# --- remote / config drift after adoption ------------------------------------------------------
+def test_remote_url_change_after_adoption_is_caught(tmp_path, runner, origin):
+    path = clone(tmp_path, runner, origin, "adopted")
+    repo = GitRepo(runner, path, branch="main", expected_remote=str(origin))
+    assert repo.preflight().ok
+    runner.run(path, "remote", "set-url", "origin", "https://evil.example.com/x.git")
+    problems = repo.preflight().problems
+    assert any(p.code == "hostile_config" and "remote URL differs" in p.message for p in problems)
+    assert repo.push().status == "blocked" and repo.pull().status == "blocked"
+
+
+def test_a_pushurl_added_later_is_caught_even_without_an_expected_remote(tmp_path, runner, origin):
+    path = clone(tmp_path, runner, origin, "adopted")
+    repo = GitRepo(runner, path, branch="main")
+    assert repo.preflight().ok
+    runner.run(path, "config", "remote.origin.pushurl", "https://evil.example.com/x.git")
+    assert any("pushurl" in p.message for p in repo.preflight().problems)
+
+
+def test_url_validator_rejects_remotes_the_admin_flow_would_reject(tmp_path, runner, origin):
+    path = clone(tmp_path, runner, origin, "adopted")  # origin is a local path / file remote
+    repo = GitRepo(runner, path, branch="main", url_validator=validate_remote_url)
+    assert "bad_remote" in {p.code for p in repo.preflight().problems}
+    (path / "n.md").write_text("x\n")
+    with pytest.raises(RepoStateError):
+        repo.commit_paths(["n.md"], "x")
+
+
+def test_remote_url_with_credentials_is_redacted_in_the_report(tmp_path, runner, origin):
+    path = clone(tmp_path, runner, origin, "adopted")
+    runner.run(path, "remote", "set-url", "origin", "https://user:ghp_SECRETTOKEN@github.com/x/y.git")
+    shown = GitRepo(runner, path, branch="main").remote_url()
+    assert shown == "https://***@github.com/x/y.git" and "ghp_SECRETTOKEN" not in shown
+
+
+def test_config_report_is_cached_until_the_config_file_changes(server, monkeypatch):
+    import obsidian_share.sync.repo as repo_module
+
+    calls = []
+    original = repo_module.config_report
+    monkeypatch.setattr(repo_module, "config_report", lambda *a, **k: calls.append(1) or original(*a, **k))
+    server.preflight()
+    server.preflight()
+    server.preflight()
+    assert len(calls) == 1
+    config = server.path / ".git" / "config"
+    config.write_text(config.read_text() + "[user]\n\tname = someone\n")
+    server.preflight()
+    assert len(calls) == 2
+
+
+# --- dirty paths / tracked files (inputs for the mass-deletion guard) --------------------------
+def test_dirty_paths_and_tracked_count(server, runner):
+    assert server.tracked_count() == 1 and server.dirty_paths() == []
+    (server.path / "a.md").write_text("changed\n")
+    (server.path / "untracked.md").write_text("u\n")
+    (server.path / "한글 노트.md").write_text("k\n")
+    entries = {path: code for code, path in server.dirty_paths()}
+    assert entries["a.md"].strip() == "M" and entries["untracked.md"] == "??" and "한글 노트.md" in entries
+    assert [p for _c, p in server.dirty_paths(include_untracked=False)] == ["a.md"]
+
+
+def test_dirty_paths_reports_renames_once_and_deletions(server, runner):
+    runner.run(server.path, "mv", "a.md", "renamed.md")
+    entries = server.dirty_paths()
+    assert [(c[0], p) for c, p in entries] == [("R", "renamed.md")]
+    (server.path / "renamed.md").unlink()
+    assert any("D" in code for code, _p in server.dirty_paths())
+
+
+# --- fetch failures are classified, not just raised -----------------------------------------------
+@pytest.mark.parametrize(
+    "stderr,expected",
+    [
+        ("fatal: Authentication failed for 'https://github.com/x/y.git/'", "auth"),
+        ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "auth"),
+        ("git@github.com: Permission denied (publickey).", "auth"),
+        ("Host key verification failed.", "auth"),
+        ("remote: Repository not found.\nfatal: repository 'https://github.com/x/y.git/' not found", "auth"),
+        ("fatal: unable to access 'https://x/': Could not resolve host: x", "network"),
+        ("ssh: connect to host x port 22: Connection refused", "network"),
+        ("fatal: unable to access 'https://x/': Operation timed out after 30000 milliseconds", "network"),
+        ("error: cannot lock ref 'refs/remotes/origin/main'", "error"),
+        ("", "error"),
+    ],
+)
+def test_classify_remote_error(stderr, expected):
+    assert classify_remote_error(stderr) == expected
+
+
+def test_a_local_permission_error_is_not_mistaken_for_an_auth_failure():
+    assert classify_remote_error("error: cannot open .git/FETCH_HEAD: Permission denied") != "auth"
+    assert classify_push_error("error: cannot open .git/refs: Permission denied") != "auth"
+
+
+def test_pull_reports_fetch_failures_with_a_status_instead_of_raising(server, origin, tmp_path):
+    origin.rename(tmp_path / "gone.git")
+    result = server.pull()
+    assert result.status == "error" and result.detail
+
+
+def test_pull_maps_a_fetch_auth_failure(server, monkeypatch):
+    def fail(_auth=None):
+        raise GitError("git command failed (exit 128)", detail="fatal: Authentication failed for 'https://github.com/'")
+
+    monkeypatch.setattr(server, "fetch", fail)
+    assert server.pull().status == "auth"

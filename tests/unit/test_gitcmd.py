@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,17 @@ INVALID = [
     "https://exa mple.com/x.git",
     "https://example.com/x.git;touch x",
     "https://example.com/$(id).git",
+    # numeric host spellings that resolvers treat as IPv4 (review: hex forms slipped through)
+    "https://0x7f.0.0.1/x.git",
+    "https://0x7f000001/x.git",
+    "https://0xa9fea9fe/x.git",
+    "https://2130706433/x.git",
+    "https://0177.0.0.1/x.git",
+    "https://100.100.100.200/x.git",  # CGNAT / Alibaba metadata, not "private" but not global
+    "https://100.64.0.1/x.git",
+    "https://db/x.git",  # single-label host = compose/k8s service name
+    "https://redis/x.git",
+    "https://example.com./x.git",
 ]
 
 
@@ -77,6 +89,7 @@ def test_dangerous_remote_urls_are_rejected(url):
 
 def test_private_hosts_can_be_allowed_explicitly_for_self_hosted_setups():
     assert validate_remote_url("https://10.0.0.5/x.git", allow_private_hosts=True)
+    assert validate_remote_url("https://gitea/x.git", allow_private_hosts=True)
     with pytest.raises(ValueError):
         validate_remote_url("https://example.com/x y", allow_private_hosts=True)
 
@@ -109,6 +122,11 @@ def test_redact_hides_url_userinfo_and_secrets():
     assert "https://***@github.com/x.git/" in out
 
 
+def test_redact_handles_at_signs_inside_the_password():
+    out = redact("fatal: https://user:p@ss@host.example/x.git denied")
+    assert "p@ss" not in out and "ss@" not in out and "https://***@host.example/x.git" in out
+
+
 def test_redact_ignores_empty_secrets():
     assert redact("plain text", secrets=("",)) == "plain text"
 
@@ -117,22 +135,50 @@ def test_redact_ignores_empty_secrets():
 def test_credential_precedence_secret_file_then_env_then_db(tmp_path):
     secrets = tmp_path / "secrets"
     secrets.mkdir()
-    env = {"GIT_PAT_MAIN": "from-slug-env", "GIT_PAT": "from-global-env"}
+    env = {"GIT_PAT_MAIN": "from-slug-env", "GIT_PAT": "from-global-env", "GIT_PAT_ALLOWED_HOSTS": "github.com"}
 
     (secrets / "git_pat_main").write_text("from-secret-file\n")
-    cred = resolve_credential("main", env=env, secrets_dir=secrets, db_value="from-db")
+    cred = resolve_credential("main", host="github.com", env=env, secrets_dir=secrets, db_value="from-db")
     assert (cred.source, cred.token) == ("secret", "from-secret-file")
 
     (secrets / "git_pat_main").unlink()
-    cred = resolve_credential("main", env=env, secrets_dir=secrets, db_value="from-db")
+    cred = resolve_credential("main", host="github.com", env=env, secrets_dir=secrets, db_value="from-db")
     assert (cred.source, cred.token) == ("env", "from-slug-env")
 
-    cred = resolve_credential("main", env={"GIT_PAT": "from-global-env"}, secrets_dir=secrets, db_value="from-db")
+    only_global = {"GIT_PAT": "from-global-env", "GIT_PAT_ALLOWED_HOSTS": "github.com"}
+    cred = resolve_credential("main", host="github.com", env=only_global, secrets_dir=secrets, db_value="from-db")
     assert (cred.source, cred.token) == ("env", "from-global-env")
 
-    cred = resolve_credential("main", env={}, secrets_dir=secrets, db_value="from-db")
+    cred = resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value="from-db")
     assert (cred.source, cred.token) == ("db", "from-db")
-    assert resolve_credential("main", env={}, secrets_dir=secrets, db_value=None) is None
+    assert resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value=None) is None
+
+
+def test_global_token_is_released_only_to_allowed_hosts(tmp_path):
+    base = {"GIT_PAT": "global-token"}
+    for env, host in [
+        (base, "github.com"),  # no allow-list configured: fail closed
+        ({**base, "GIT_PAT_ALLOWED_HOSTS": "github.com"}, "evil.example.com"),
+        ({**base, "GIT_PAT_ALLOWED_HOSTS": "github.com"}, None),
+    ]:
+        assert resolve_credential("main", host=host, env=env, secrets_dir=tmp_path, db_value=None) is None
+    ok = resolve_credential(
+        "main", host="GitHub.com", env={**base, "GIT_PAT_ALLOWED_HOSTS": "gitlab.com, github.com"}, secrets_dir=tmp_path, db_value=None
+    )
+    assert ok is not None and ok.token == "global-token"
+
+
+def test_secret_files_may_be_symlinks_inside_the_secrets_dir_but_not_outside(tmp_path):
+    secrets = tmp_path / "secrets"
+    (secrets / "..data").mkdir(parents=True)
+    (secrets / "..data" / "git_pat_main").write_text("k8s-token\n")
+    (secrets / "git_pat_main").symlink_to("..data/git_pat_main")  # how Kubernetes mounts secrets
+    assert resolve_credential("main", env={}, secrets_dir=secrets, db_value=None).token == "k8s-token"
+
+    outside = tmp_path / "outside-secret"
+    outside.write_text("stolen")
+    (secrets / "git_pat_other").symlink_to(outside)
+    assert resolve_credential("other", env={}, secrets_dir=secrets, db_value=None) is None
 
 
 def test_credential_slug_is_validated_before_touching_the_filesystem(tmp_path):
@@ -141,7 +187,7 @@ def test_credential_slug_is_validated_before_touching_the_filesystem(tmp_path):
 
 
 def test_credential_repr_never_contains_the_token(tmp_path):
-    cred = resolve_credential("main", env={"GIT_PAT": "super-secret"}, secrets_dir=tmp_path, db_value=None)
+    cred = resolve_credential("main", env={"GIT_PAT_MAIN": "super-secret"}, secrets_dir=tmp_path, db_value=None)
     assert "super-secret" not in repr(cred) and "super-secret" not in str(cred)
 
 
@@ -168,6 +214,35 @@ def test_askpass_answers_only_for_the_pinned_host(tmp_path):
     assert evil.returncode != 0 and "tok123" not in evil.stdout + evil.stderr
     lookalike = run_askpass(script, "Password for 'https://github.com.evil.io': ", **env)
     assert lookalike.returncode != 0 and "tok123" not in lookalike.stdout
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Password for 'https://github.com'@evil.example.com': ",  # unanchored regexes matched the first host
+        "Password for 'https://github.com@evil.example.com': ",  # userinfo trick: real host is evil
+        "Password for 'http://github.com': ",  # wrong scheme
+        "Password for 'ssh://github.com': ",
+        "Password for 'https://github.com:8443@evil.example.com': ",
+        "Password for 'https://GITHUB.COM.evil.io': ",
+        "Enter passphrase for key '/home/x/.ssh/id_rsa': ",
+        "Password for 'https://github.com': extra",
+        "github.com",
+        "",
+    ],
+)
+def test_askpass_denies_tricky_or_unparseable_prompts(tmp_path, prompt):
+    script = ensure_askpass(tmp_path)
+    env = {"OBS_SHARE_PAT": "tok123", "OBS_SHARE_PIN_HOST": "github.com"}
+    result = run_askpass(script, prompt, **env)
+    assert result.returncode != 0 and "tok123" not in result.stdout + result.stderr
+
+
+def test_askpass_accepts_scheme_port_and_case_variants_of_the_pinned_host(tmp_path):
+    script = ensure_askpass(tmp_path)
+    env = {"OBS_SHARE_PAT": "tok123", "OBS_SHARE_PIN_HOST": "github.com"}
+    for prompt in ("Password for 'https://github.com': ", "Password for 'https://bot@GitHub.com:443': "):
+        assert run_askpass(script, prompt, **env).stdout.strip() == "tok123"
 
 
 def test_askpass_reads_token_file_and_refuses_without_pin(tmp_path):
@@ -265,11 +340,61 @@ def test_git_error_exposes_generic_message_and_redacted_detail(tmp_path, runner)
     assert err.returncode != 0
 
 
-def test_runner_timeout_becomes_git_error(tmp_path, runner):
-    fast = GitRunner(home=tmp_path / "home", allowed_protocols="file", default_timeout=0.001)
+def test_runner_timeout_kills_the_whole_process_group(tmp_path, runner):
+    marker = tmp_path / "child-survived"
+    started = time.monotonic()
     with pytest.raises(GitError) as info:
-        fast.run(tmp_path, "--version")
+        # the alias spawns a grandchild (like git-remote-https / ssh would be)
+        runner.run(None, "-c", f"alias.slow=!sh -c 'sleep 3; touch {marker}' & wait", "slow", timeout=0.4)
     assert "timed out" in info.value.public_message
+    assert time.monotonic() - started < 3
+    time.sleep(3.2)
+    assert not marker.exists(), "the grandchild must be killed with the group"
+
+
+def test_runner_decodes_non_utf8_output_without_crashing(runner):
+    """A pulled commit may contain a file name that is not valid UTF-8 (APFS refuses to create one,
+    so emit the raw byte from a command instead). The run must not raise UnicodeDecodeError."""
+    result = runner.run(None, "-c", "alias.bad=!printf 'pre-\\377-post'", "bad")
+    assert result.stdout.startswith("pre-") and result.stdout.endswith("-post")
+
+
+def test_runner_sets_a_deny_askpass_even_without_a_credential(tmp_path, runner):
+    env = runner.environment()
+    assert env["GIT_ASKPASS"].endswith("askpass.sh")
+    denied = run_askpass(Path(env["GIT_ASKPASS"]), "Password for 'https://github.com': ")
+    assert denied.returncode != 0 and denied.stdout.strip() == ""
+    assert env["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_runner_overrides_signature_autostash_and_protection_settings(tmp_path, runner):
+    args = " ".join(runner.base_args())
+    for expected in (
+        "core.askpass=", "merge.autoStash=false", "rebase.autoStash=false", "merge.verifySignatures=false",
+        "log.showSignature=false", "gpg.program=/bin/false", "core.protectNTFS=true", "core.protectHFS=true",
+        "transfer.fsckObjects=true",
+    ):
+        assert expected in args, expected
+
+
+def test_ssh_command_never_falls_back_to_the_real_home(tmp_path):
+    cmd = GitRunner(home=tmp_path / "h").environment()["GIT_SSH_COMMAND"]
+    for expected in ("IdentityAgent=none", "GlobalKnownHostsFile=/dev/null", "UserKnownHostsFile=/dev/null", "IdentityFile=/dev/null"):
+        assert expected in cmd
+    keyed = GitRunner(home=tmp_path / "h2", ssh_key=tmp_path / "id", known_hosts=tmp_path / "kh").environment()["GIT_SSH_COMMAND"]
+    assert f"-i {tmp_path / 'id'}" in keyed and f"UserKnownHostsFile={tmp_path / 'kh'}" in keyed
+
+
+def test_runner_reports_the_git_version(runner):
+    assert isinstance(runner.git_version, tuple) and runner.git_version[0] >= 2
+
+
+def test_raw_runs_do_not_add_neutralising_flags(tmp_path, runner):
+    repo = tmp_path / "repo"
+    make_repo(repo, runner)
+    listed = runner.run(repo, "config", "--list", raw=True).stdout
+    assert "core.hookspath" not in listed.lower()
+    assert "core.hookspath=/dev/null" in runner.run(repo, "config", "--list").stdout.lower()
 
 
 def test_python_is_available_for_the_askpass_wrapper():
