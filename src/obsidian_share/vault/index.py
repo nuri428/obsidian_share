@@ -1,29 +1,35 @@
 """In-memory index of a vault: link resolution, backlinks, graph and search.
 
+Concurrency model (review finding: stale visibility under threads):
+
+* ``IndexSnapshot`` is immutable. All read logic and every memoized derived value live on a
+  snapshot, so a result can only ever be computed from, and cached with, the data it was
+  derived from.
+* ``VaultIndex`` owns the *current* snapshot reference. A write builds a brand-new snapshot
+  and swaps one reference (atomic in CPython). Request handlers call ``snapshot()`` once and
+  read only from it, so a write that lands mid-request cannot mix old and new data.
+
 The index always holds *every* note. Anonymous web queries pass ``public_only=True`` so the
 same structure serves both the public site and the authenticated MCP surface.
-
-Derived data (lookup tables, link maps, graph, public assets, fingerprint) is memoized per
-``version``. The version comes from a process-wide counter, so two index instances can never
-share a version and a rebuilt index can never be mistaken for the old one by a cache.
-Mutations are expected to be serialized by the caller (the git/sync lock).
 """
 
 from __future__ import annotations
 
 import hashlib
 import itertools
+import threading
 import unicodedata
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any
 
 from obsidian_share.vault.parser import ParsedNote, parse_note
 from obsidian_share.vault.paths import PathError, ensure_note_path, normalize_rel
 from obsidian_share.vault.snippet import make_snippet
 from obsidian_share.vault.visibility import PublishRules, Visibility, evaluate, glob_match
-from obsidian_share.vault.walk import is_safe_file, iter_vault_files
+from obsidian_share.vault.walk import SafeRead, iter_vault_files, read_regular_file
 
 MAX_NOTE_BYTES = 2_000_000
 _VERSIONS = itertools.count(1)
@@ -36,9 +42,11 @@ class NoteRecord:
     text: str
     parsed: ParsedNote
     visibility: Visibility
-    sha: str
+    sha: str  # sha256 of the raw bytes on disk (what optimistic-concurrency writes compare)
     mtime: float
     size: int
+    # Set when the note cannot be rewritten losslessly (too large / not valid UTF-8).
+    readonly_reason: str | None = None
 
     @property
     def stem(self) -> str:
@@ -52,112 +60,65 @@ class _Tables:
     by_alias: dict[str, tuple[str, ...]]
 
 
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _depth_key(path: str) -> tuple[int, str]:
     return (path.count("/"), path)
 
 
-class VaultIndex:
-    def __init__(self, root: Path, rules: PublishRules) -> None:
-        self.root = root
-        self.rules = rules
-        self.version = next(_VERSIONS)
-        self._records: dict[str, NoteRecord] = {}
-        self._assets: set[str] = set()
-        self._memo: dict[Any, Any] = {}
-        self._memo_version = -1
-
-    # ---- construction / mutation -------------------------------------------------
-    @classmethod
-    def build(cls, root: Path, rules: PublishRules) -> VaultIndex:
-        index = cls(root, rules)
-        for file, rel in iter_vault_files(root):
-            if rel.lower().endswith(".md"):
-                index._load(file, rel)
-            else:
-                index._assets.add(rel)
-        index._touch()
-        return index
-
-    def _touch(self) -> None:
-        self.version = next(_VERSIONS)
-
-    def _load(self, file: Path, rel: str) -> None:
-        stat = file.stat()
-        text = (
-            ""
-            if stat.st_size > MAX_NOTE_BYTES
-            else file.read_text(encoding="utf-8", errors="replace")
-        )
-        parsed = parse_note(text)
-        self._records[rel] = NoteRecord(
-            path=rel,
-            title=parsed.title(PurePosixPath(rel).stem),
-            text=text,
-            parsed=parsed,
-            visibility=evaluate(rel, parsed, self.rules),
-            sha=_sha(text),
-            mtime=stat.st_mtime,
-            size=stat.st_size,
-        )
-
-    def update_file(self, rel: str) -> None:
-        rel = ensure_note_path(rel)
-        file = self._disk_path(rel)
-        if file is None:
-            self._records.pop(rel, None)
-        else:
-            self._load(file, rel)
-        self._touch()
-
-    def remove_file(self, rel: str) -> None:
+def make_record(rel: str, read: SafeRead, rules: PublishRules) -> NoteRecord:
+    """Build a record from raw bytes; oversize and undecodable files are flagged read-only."""
+    reason: str | None = None
+    if read.oversize:
+        text, reason = "", "oversize"
+        sha = f"oversize:{read.size}:{int(read.mtime * 1000)}"
+    else:
+        sha = hashlib.sha256(read.data).hexdigest()
         try:
-            rel = normalize_rel(rel)
-        except PathError:
-            return
-        self._records.pop(rel, None)
-        self._touch()
+            text = read.data.decode("utf-8")
+        except UnicodeDecodeError:
+            text, reason = read.data.decode("utf-8", errors="replace"), "undecodable"
+    parsed = parse_note(text.removeprefix("﻿"))
+    return NoteRecord(
+        path=rel,
+        title=parsed.title(PurePosixPath(rel).stem),
+        text=text,
+        parsed=parsed,
+        visibility=evaluate(rel, parsed, rules),
+        sha=sha,
+        mtime=read.mtime,
+        size=read.size,
+        readonly_reason=reason,
+    )
 
-    def set_rules(self, rules: PublishRules) -> None:
-        self._records = {
-            path: replace(rec, visibility=evaluate(path, rec.parsed, rules))
-            for path, rec in self._records.items()
-        }
-        self.rules = rules
-        self._touch()
 
-    def refresh_assets(self) -> None:
-        """Re-scan non-note files (cheap; called after pulls or attachment writes)."""
-        self._assets = {rel for _, rel in iter_vault_files(self.root) if not rel.lower().endswith(".md")}
-        self._touch()
+@dataclass(frozen=True, eq=False)
+class IndexSnapshot:
+    """Immutable view of the vault at one moment. Safe to share between threads."""
 
-    def _disk_path(self, rel: str) -> Path | None:
-        for candidate in (self.root / rel, self.root / unicodedata.normalize("NFD", rel)):
-            if is_safe_file(self.root, candidate):
-                return candidate
-        return None
+    rules: PublishRules
+    notes: Mapping[str, NoteRecord]
+    assets: frozenset[str]
+    version: int
+    _memo: dict[Any, Any] = field(default_factory=dict, repr=False)
 
     def _cached(self, key: Any, factory: Callable[[], Any]) -> Any:
-        if self._memo_version != self.version:
-            self._memo = {}
-            self._memo_version = self.version
-        if key not in self._memo:
-            self._memo[key] = factory()
-        return self._memo[key]
+        # Values are pure functions of this immutable snapshot, so a racing duplicate
+        # computation is harmless and never stale.
+        try:
+            return self._memo[key]
+        except KeyError:
+            value = self._memo[key] = factory()
+            return value
 
     # ---- lookup ------------------------------------------------------------------
     def paths(self) -> list[str]:
-        return sorted(self._records)
+        return sorted(self.notes)
 
     def get(self, rel: str) -> NoteRecord | None:
-        return self._records.get(rel)
+        return self.notes.get(rel)
 
     def records(self, *, public_only: bool = False) -> list[NoteRecord]:
         def build() -> tuple[NoteRecord, ...]:
-            recs = (self._records[p] for p in sorted(self._records))
+            recs = (self.notes[p] for p in sorted(self.notes))
             return tuple(r for r in recs if r.visibility.public or not public_only)
 
         return list(self._cached(("records", public_only), build))
@@ -175,10 +136,10 @@ class VaultIndex:
 
     def _tables(self) -> _Tables:
         def build() -> _Tables:
-            by_path = {p.lower(): p for p in self._records}
+            by_path = {p.lower(): p for p in self.notes}
             stems: dict[str, list[str]] = {}
             aliases: dict[str, list[str]] = {}
-            for path, rec in self._records.items():
+            for path, rec in self.notes.items():
                 stems.setdefault(rec.stem.lower(), []).append(path)
                 for alias in rec.parsed.aliases:
                     aliases.setdefault(alias.lower(), []).append(path)
@@ -191,7 +152,7 @@ class VaultIndex:
         return self._cached("tables", build)  # type: ignore[no-any-return]
 
     def _is_public(self, path: str) -> bool:
-        rec = self._records.get(path)
+        rec = self.notes.get(path)
         return bool(rec and rec.visibility.public)
 
     def _pick(self, candidates: Sequence[str], public_only: bool) -> str:
@@ -227,9 +188,9 @@ class VaultIndex:
         def build() -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
             out: dict[str, tuple[str, ...]] = {}
             back: dict[str, list[str]] = {}
-            for path in sorted(self._records):
+            for path in sorted(self.notes):
                 seen: dict[str, None] = {}
-                for link in self._records[path].parsed.links:
+                for link in self.notes[path].parsed.links:
                     resolved = self.resolve_link(link.target, public_only=public_only)
                     if resolved and resolved != path:
                         seen.setdefault(resolved)
@@ -251,12 +212,12 @@ class VaultIndex:
     def resolve_asset(self, name: str) -> str | None:
         """Find an attachment by vault path or bare file name (shortest path wins)."""
         wanted = unicodedata.normalize("NFC", name.strip()).lstrip("/")
-        if wanted in self._assets:
+        if wanted in self.assets:
             return wanted
 
         def build() -> dict[str, str]:
             by_name: dict[str, str] = {}
-            for asset in sorted(self._assets, key=_depth_key, reverse=True):
+            for asset in sorted(self.assets, key=_depth_key, reverse=True):
                 by_name[asset.rsplit("/", 1)[-1].lower()] = asset
             return by_name
 
@@ -278,7 +239,7 @@ class VaultIndex:
 
     # ---- graph -------------------------------------------------------------------
     def graph(self, *, public_only: bool) -> dict[str, list[dict[str, Any]]]:
-        """Cached per version; callers must treat the result as read-only."""
+        """Cached per snapshot; callers must treat the result as read-only."""
         return self._cached(("graph", public_only), lambda: self._build_graph(public_only))  # type: ignore[no-any-return]
 
     def _build_graph(self, public_only: bool) -> dict[str, list[dict[str, Any]]]:
@@ -391,3 +352,154 @@ class VaultIndex:
         if needle in rec.parsed.body.lower():
             score += 1
         return score
+
+
+class VaultIndex:
+    """Holder of the current snapshot. Writers serialize on a lock and swap the reference.
+
+    Read helpers below delegate to ``snapshot()`` for convenience; code that needs several
+    consistent reads (a web request, an MCP call) must take ``snapshot()`` once instead.
+    """
+
+    def __init__(self, root: Path, rules: PublishRules) -> None:
+        self.root = root
+        self._write_lock = threading.RLock()
+        self._snapshot = IndexSnapshot(
+            rules=rules,
+            notes=MappingProxyType({}),
+            assets=frozenset(),
+            version=next(_VERSIONS),
+        )
+
+    # ---- snapshots ---------------------------------------------------------------
+    def snapshot(self) -> IndexSnapshot:
+        return self._snapshot
+
+    @property
+    def version(self) -> int:
+        return self._snapshot.version
+
+    @property
+    def rules(self) -> PublishRules:
+        return self._snapshot.rules
+
+    def _publish(
+        self,
+        *,
+        notes: Mapping[str, NoteRecord] | None = None,
+        assets: frozenset[str] | None = None,
+        rules: PublishRules | None = None,
+    ) -> None:
+        current = self._snapshot
+        self._snapshot = IndexSnapshot(
+            rules=rules if rules is not None else current.rules,
+            notes=MappingProxyType(dict(notes)) if notes is not None else current.notes,
+            assets=assets if assets is not None else current.assets,
+            version=next(_VERSIONS),
+        )
+
+    # ---- construction / mutation -------------------------------------------------
+    @classmethod
+    def build(cls, root: Path, rules: PublishRules) -> VaultIndex:
+        index = cls(root, rules)
+        notes: dict[str, NoteRecord] = {}
+        assets: set[str] = set()
+        for _file, rel in iter_vault_files(root):
+            if not rel.lower().endswith(".md"):
+                assets.add(rel)
+            elif (read := read_regular_file(root, rel, max_bytes=MAX_NOTE_BYTES)) is not None:
+                notes[rel] = make_record(rel, read, rules)
+        index._publish(notes=notes, assets=frozenset(assets))
+        return index
+
+    def update_files(self, rels: Iterable[str]) -> None:
+        """Re-read the given notes from disk and publish ONE new snapshot for the batch."""
+        checked = [ensure_note_path(rel) for rel in rels]
+        with self._write_lock:
+            current = self._snapshot
+            notes = dict(current.notes)
+            for rel in checked:
+                read = read_regular_file(self.root, rel, max_bytes=MAX_NOTE_BYTES)
+                if read is None:
+                    notes.pop(rel, None)
+                else:
+                    notes[rel] = make_record(rel, read, current.rules)
+            self._publish(notes=notes)
+
+    def update_file(self, rel: str) -> None:
+        self.update_files([rel])
+
+    def remove_file(self, rel: str) -> None:
+        try:
+            rel = normalize_rel(rel)
+        except PathError:
+            return
+        with self._write_lock:
+            notes = dict(self._snapshot.notes)
+            notes.pop(rel, None)
+            self._publish(notes=notes)
+
+    def set_rules(self, rules: PublishRules) -> None:
+        with self._write_lock:
+            notes = {
+                path: replace(rec, visibility=evaluate(path, rec.parsed, rules))
+                for path, rec in self._snapshot.notes.items()
+            }
+            self._publish(notes=notes, rules=rules)
+
+    def refresh_assets(self) -> None:
+        """Re-scan non-note files (cheap; called after pulls or attachment writes)."""
+        found = frozenset(
+            rel for _file, rel in iter_vault_files(self.root) if not rel.lower().endswith(".md")
+        )
+        with self._write_lock:
+            self._publish(assets=found)
+
+    # ---- convenience reads (each call uses the then-current snapshot) -------------
+    def paths(self) -> list[str]:
+        return self._snapshot.paths()
+
+    def get(self, rel: str) -> NoteRecord | None:
+        return self._snapshot.get(rel)
+
+    def records(self, *, public_only: bool = False) -> list[NoteRecord]:
+        return self._snapshot.records(public_only=public_only)
+
+    def public_fingerprint(self) -> str:
+        return self._snapshot.public_fingerprint()
+
+    def resolve_link(self, target: str, *, public_only: bool = False) -> str | None:
+        return self._snapshot.resolve_link(target, public_only=public_only)
+
+    def resolve_asset(self, name: str) -> str | None:
+        return self._snapshot.resolve_asset(name)
+
+    def public_assets(self) -> frozenset[str]:
+        return self._snapshot.public_assets()
+
+    def outlinks(self, path: str) -> list[str]:
+        return self._snapshot.outlinks(path)
+
+    def backlinks(self, path: str, *, public_only: bool = False) -> list[str]:
+        return self._snapshot.backlinks(path, public_only=public_only)
+
+    def graph(self, *, public_only: bool) -> dict[str, list[dict[str, Any]]]:
+        return self._snapshot.graph(public_only=public_only)
+
+    def local_graph(
+        self, center: str, *, depth: int, public_only: bool
+    ) -> dict[str, list[dict[str, Any]]]:
+        return self._snapshot.local_graph(center, depth=depth, public_only=public_only)
+
+    def search(
+        self,
+        query: str,
+        *,
+        public_only: bool,
+        limit: int = 20,
+        tag: str | None = None,
+        folder: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._snapshot.search(
+            query, public_only=public_only, limit=limit, tag=tag, folder=folder
+        )

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from obsidian_share.vault.index import NoteRecord, VaultIndex
+from obsidian_share.vault.index import IndexSnapshot, NoteRecord, VaultIndex
 
 
 @dataclass
@@ -45,5 +45,5 @@ def note_meta(rec: NoteRecord) -> dict[str, Any]:
     }
 
 
-def public_tree(index: VaultIndex) -> TreeNode:
+def public_tree(index: IndexSnapshot | VaultIndex) -> TreeNode:
     return build_tree(index.records(public_only=True))

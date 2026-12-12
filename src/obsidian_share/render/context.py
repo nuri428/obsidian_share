@@ -5,11 +5,11 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from obsidian_share.render.markdown import RenderContext
-from obsidian_share.vault.index import VaultIndex
+from obsidian_share.vault.index import IndexSnapshot, VaultIndex
 
 
 def context_for(
-    index: VaultIndex, *, public_only: bool, url_prefix: str = "", max_embed_depth: int = 1
+    index: IndexSnapshot | VaultIndex, *, public_only: bool, url_prefix: str = "", max_embed_depth: int = 1
 ) -> RenderContext:
     def read_note(path: str) -> str | None:
         record = index.get(path)

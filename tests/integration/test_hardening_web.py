@@ -109,3 +109,55 @@ def test_404_page_keeps_vault_prefix_and_api_404_is_json(tmp_path):
     assert client.get("/v/main/api/nothing").headers["content-type"].startswith("application/json")
     # a note whose path merely contains "api" must still get the HTML 404
     assert "text/html" in client.get("/v/main/n/dev/api/x").headers["content-type"]
+
+
+def _client_for(vaults: dict[str, Path], *, multi: bool = False) -> TestClient:
+    views = {
+        slug: VaultView(slug=slug, name=slug.title(), index=VaultIndex.build(root, PublishRules()))
+        for slug, root in vaults.items()
+    }
+    provider = StaticSiteProvider(
+        vaults=views, default_slug=next(iter(views)), multi_vault=multi, site=SiteSettings()
+    )
+    return TestClient(create_app(provider))
+
+
+def test_assets_revalidate_instead_of_being_cached_for_minutes(tmp_path):
+    (tmp_path / "pic.png").write_bytes(b"\x89PNG-1")
+    write(tmp_path, "n.md", "---\npublish: true\n---\n![[pic.png]]")
+    client = _client_for({"main": tmp_path})
+    res = client.get("/assets/pic.png")
+    assert res.status_code == 200 and res.headers["cache-control"] == "no-cache"
+    assert client.get("/assets/pic.png", headers={"If-None-Match": res.headers["etag"]}).status_code == 304
+
+
+def test_swapped_asset_symlink_is_not_served(tmp_path):
+    secret = tmp_path / "outside.png"
+    secret.write_bytes(b"SECRET")
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "pic.png").write_bytes(b"ok")
+    write(vault, "n.md", "---\npublish: true\n---\n![[pic.png]]")
+    client = _client_for({"main": vault})
+    assert client.get("/assets/pic.png").status_code == 200
+    (vault / "pic.png").unlink()
+    (vault / "pic.png").symlink_to(secret)
+    assert client.get("/assets/pic.png").status_code == 404
+
+
+def test_healthz_reveals_nothing_about_vaults(tmp_path):
+    write(tmp_path, "n.md", "---\npublish: true\n---\nx")
+    assert _client_for({"main": tmp_path}).get("/healthz").json() == {"status": "ok"}
+
+
+def test_slug_vault_without_public_notes_looks_like_an_unknown_vault(tmp_path):
+    pub, priv = tmp_path / "pub", tmp_path / "priv"
+    write(pub, "a.md", "---\npublish: true\n---\nhello")
+    write(priv, "b.md", "---\npublish: false\n---\nsecret")
+    client = _client_for({"pub": pub, "priv": priv}, multi=True)
+    assert client.get("/v/pub/").status_code == 200
+    hidden, unknown = client.get("/v/priv/"), client.get("/v/nope/")
+    assert hidden.status_code == unknown.status_code == 404
+    assert hidden.text.replace("priv", "x") == unknown.text.replace("nope", "x")
+    listing = client.get("/").text
+    assert "/v/pub/" in listing and "/v/priv/" not in listing and "Priv" not in listing

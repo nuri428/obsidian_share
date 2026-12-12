@@ -59,8 +59,8 @@ def create_app(provider: SiteProvider) -> FastAPI:
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
     @app.get("/healthz", include_in_schema=False)
-    async def healthz() -> dict[str, object]:
-        return {"status": "ok", "vaults": len(provider.vaults())}
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
 
     app.mount("/static", StaticFiles(directory=str(PACKAGE_DIR / "static")), name="static")
     app.include_router(create_public_router(provider, templates))
