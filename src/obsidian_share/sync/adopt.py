@@ -17,6 +17,16 @@ from obsidian_share.sync.gitcmd import GitError, GitRunner
 
 _TRUE = frozenset({"true", "yes", "on", "1"})
 _URL_REWRITE = re.compile(r"url\..+\.(insteadof|pushinsteadof)")
+# Config keys whose NAME is chosen by the repo owner and that make git run a program:
+# `git add` runs filter.<any>.clean for files matched by .gitattributes, a merge/rebase runs
+# merge.<any>.driver, `git diff` runs diff.<any>.textconv, and remote.<any>.vcs/uploadpack name
+# programs outright. Since the name is arbitrary they cannot be pre-empted with `-c`.
+_EXEC_KEY = re.compile(
+    r"filter\..+\.(clean|smudge|process)"
+    r"|merge\..+\.(driver|recursivedriver)"
+    r"|diff\..+\.(textconv|command)"
+    r"|remote\..+\.(vcs|uploadpack|receivepack)"
+)
 _WARN_EXACT = {
     "core.fsmonitor": "runs a program on status",
     "core.sshcommand": "replaces the ssh command",
@@ -73,6 +83,8 @@ def _classify_config(
             blocking.append(f"config include directive ({key}) cannot be neutralised")
         elif _URL_REWRITE.fullmatch(key):
             blocking.append(f"url rewrite rule ({key}) can silently redirect the remote")
+        elif _EXEC_KEY.fullmatch(key):
+            blocking.append(f"{key} makes git run an external program and cannot be neutralised")
         elif key == "core.worktree":
             blocking.append("core.worktree relocates the working tree")
         elif key == "core.bare" and value.strip().lower() in _TRUE:
@@ -94,6 +106,18 @@ def _classify_config(
     if expected_remote is not None and remote_url != expected_remote:
         blocking.append("remote URL differs from the configured one")
     return blocking, warnings, remote_url
+
+
+def config_blockers(
+    runner: GitRunner, path: Path, expected_remote: str | None = None
+) -> list[str]:
+    """Reasons this repository's own config makes it unsafe to run git in. Called before every
+    sync operation, so a config edited after adoption is caught too."""
+    try:
+        entries = _config_entries(runner, path)
+    except GitError as exc:
+        return [exc.public_message]
+    return _classify_config(entries, expected_remote)[0]
 
 
 def _filesystem_warnings(path: Path) -> list[str]:

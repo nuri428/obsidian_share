@@ -43,6 +43,14 @@ def test_remote_mismatch_blocks_adoption(setup):
         ('[url "https://evil.example.com/"]\n\tpushInsteadOf = https://github.com/\n', "insteadof"),
         ("[core]\n\tworktree = /home/someone\n", "worktree"),
         ("[core]\n\tbare = true\n", "bare"),
+        ('[filter "evil"]\n\tclean = touch /tmp/x\n', "filter"),
+        ('[filter "evil"]\n\tsmudge = touch /tmp/x\n', "filter"),
+        ('[filter "evil"]\n\tprocess = touch /tmp/x\n', "filter"),
+        ('[merge "evil"]\n\tdriver = touch /tmp/x\n', "merge"),
+        ('[diff "evil"]\n\ttextconv = touch /tmp/x\n', "diff"),
+        ('[diff "evil"]\n\tcommand = touch /tmp/x\n', "diff"),
+        ('[remote "origin"]\n\tvcs = evil\n', "vcs"),
+        ('[remote "origin"]\n\tuploadpack = touch /tmp/x\n', "uploadpack"),
     ],
 )
 def test_unneutralisable_config_blocks_adoption(setup, snippet, needle):
@@ -61,7 +69,7 @@ def test_unneutralisable_config_blocks_adoption(setup, snippet, needle):
         ("[core]\n\thooksPath = /tmp/hooks\n", "hookspath"),
         ('[credential]\n\thelper = store\n', "credential"),
         ("[commit]\n\tgpgsign = true\n", "gpgsign"),
-        ('[filter "lfs"]\n\tclean = git-lfs clean -- %f\n', "filter"),
+        ('[filter "lfs"]\n\trequired = false\n', "filter"),
         ("[diff]\n\texternal = /tmp/difftool\n", "diff.external"),
         ("[http]\n\tproxy = http://proxy.example:3128\n", "proxy"),
         ("[core]\n\tautocrlf = true\n", "autocrlf"),

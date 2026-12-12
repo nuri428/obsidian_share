@@ -343,3 +343,40 @@ def test_hostile_repo_config_never_executes_during_commit_pull_push(tmp_path, se
     server.pull()
     server.push()
     assert sorted(p.name for p in tmp_path.glob("PWNED*")) == []
+
+
+HOSTILE_EXEC_CONFIG = [
+    '[filter "evil"]\n\tclean = sh -c "touch {marker}-clean; cat"\n',
+    '[filter "evil"]\n\tsmudge = sh -c "touch {marker}-smudge; cat"\n',
+    '[merge "evil"]\n\tdriver = sh -c "touch {marker}-merge"\n',
+    '[diff "evil"]\n\ttextconv = sh -c "touch {marker}-textconv; cat"\n',
+]
+
+
+@pytest.mark.parametrize("snippet", HOSTILE_EXEC_CONFIG)
+def test_attribute_filters_and_drivers_in_repo_config_block_all_operations(tmp_path, server, plugin, runner, snippet):
+    """`filter.<any name>.clean` runs on `git add` for files matching .gitattributes. The name is
+    arbitrary so it cannot be overridden with -c: the repo must be refused instead."""
+    marker = tmp_path / "PWNED"
+    config = server.path / ".git" / "config"
+    config.write_text(config.read_text() + snippet.format(marker=marker))
+    (server.path / ".gitattributes").write_text("*.md filter=evil merge=evil diff=evil\n")
+    (server.path / "n.md").write_text("x\n")
+    assert "hostile_config" in codes(server)
+    with pytest.raises(RepoStateError) as info:
+        server.commit_paths(["n.md"], "hostile")
+    assert "hostile_config" in {p.code for p in info.value.problems}
+    commit_push(runner, plugin, "p.md", "p\n")
+    assert server.pull().status == "blocked"
+    assert server.push().status == "blocked"
+    assert sorted(p.name for p in tmp_path.glob("PWNED*")) == []
+
+
+def test_config_added_after_adoption_is_caught_on_the_next_operation(tmp_path, server):
+    (server.path / "n.md").write_text("x\n")
+    assert server.commit_paths(["n.md"], "fine") is not None
+    config = server.path / ".git" / "config"
+    config.write_text(config.read_text() + '[filter "late"]\n\tclean = touch ' + str(tmp_path / "PWNED") + "\n")
+    (server.path / "m.md").write_text("y\n")
+    with pytest.raises(RepoStateError):
+        server.commit_paths(["m.md"], "too late")

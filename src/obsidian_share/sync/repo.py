@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from obsidian_share.sync.adopt import config_blockers
 from obsidian_share.sync.credentials import Credential
 from obsidian_share.sync.gitcmd import GitError, GitResult, GitRunner, validate_remote_url
 from obsidian_share.vault.paths import normalize_rel
@@ -196,6 +197,8 @@ class GitRepo:
             problems.append(Problem("locked", "index.lock is present (another git process?)"))
         if any((git_dir / marker).exists() for marker in _IN_PROGRESS):
             problems.append(Problem("in_progress", "a rebase, merge or similar operation is in progress"))
+
+        problems += [Problem("hostile_config", reason) for reason in config_blockers(self.runner, self.path)]
 
         symbolic = self._git("symbolic-ref", "-q", "HEAD", check=False)
         branch: str | None = None
