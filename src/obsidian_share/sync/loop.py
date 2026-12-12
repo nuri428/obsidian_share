@@ -1,0 +1,103 @@
+"""asyncio scheduler for one vault's ``SyncWorker``.
+
+* periodic sync every ``pull_interval`` (the first one runs immediately)
+* a burst of MCP commits is coalesced into one sync, ``push_debounce`` seconds after the FIRST
+  commit (trailing-edge debouncing would starve the push while writes keep arriving)
+* ``kick()`` (webhook, "sync now") runs a sync right away
+* consecutive failures back off exponentially up to ``max_backoff``; one success resets it
+
+Blocking git work runs in a thread (``asyncio.to_thread``) so the event loop never stalls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from typing import Protocol
+
+from obsidian_share.sync.settings import SyncReport, SyncSettings
+
+log = logging.getLogger(__name__)
+DEFAULT_MAX_BACKOFF = 900.0
+
+
+class _Worker(Protocol):
+    def sync_once(self) -> SyncReport: ...
+
+    def push_requested(self) -> bool: ...
+
+
+class SyncLoop:
+    def __init__(
+        self, worker: _Worker, settings: SyncSettings, *, max_backoff: float = DEFAULT_MAX_BACKOFF
+    ) -> None:
+        if max_backoff <= 0:
+            raise ValueError("max_backoff must be positive")
+        self.worker = worker
+        self.settings = settings
+        self.consecutive_failures = 0
+        self._max_backoff = max_backoff
+        self._wake: asyncio.Event | None = None
+        self._stopping = False
+        self._kicked = False
+        self._push_due: float | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    # ---- thread-safe controls -------------------------------------------------------
+    def _signal(self) -> None:
+        if self._loop is not None and self._wake is not None:
+            self._loop.call_soon_threadsafe(self._wake.set)
+
+    def notify_commit(self) -> None:
+        """Called after the server committed something: schedule a debounced sync."""
+        if self._push_due is None:
+            self._push_due = time.monotonic() + self.settings.push_debounce
+        self._signal()
+
+    def kick(self) -> None:
+        """Run a sync as soon as possible (webhook, manual 'sync now')."""
+        self._kicked = True
+        self._signal()
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._signal()
+
+    # ---- main loop --------------------------------------------------------------------
+    def _next_pull_delay(self) -> float:
+        if self.consecutive_failures == 0:
+            return self.settings.pull_interval
+        backed_off = self.settings.pull_interval * (2 ** (self.consecutive_failures - 1))
+        return min(backed_off, self._max_backoff)
+
+    async def run(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        next_pull = time.monotonic()  # the first sync runs immediately
+        while not self._stopping:
+            due = next_pull if self._push_due is None else min(next_pull, self._push_due)
+            timeout = max(due - time.monotonic(), 0.0)
+            if not (self._kicked or self._stopping):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+            self._wake.clear()
+            if self._stopping:
+                break
+            now = time.monotonic()
+            if not (self._kicked or now >= next_pull or (self._push_due is not None and now >= self._push_due)):
+                continue  # woken only to recompute the timeout
+            self._kicked = False
+            self._push_due = None
+            failed = await self._sync()
+            self.consecutive_failures = self.consecutive_failures + 1 if failed else 0
+            next_pull = time.monotonic() + self._next_pull_delay()
+
+    async def _sync(self) -> bool:
+        try:
+            report = await asyncio.to_thread(self.worker.sync_once)
+        except Exception:
+            log.exception("sync worker crashed; will retry")
+            return True
+        return report.outcome in {"error", "blocked"}
