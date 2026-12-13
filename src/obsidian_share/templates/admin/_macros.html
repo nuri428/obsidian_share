@@ -1,0 +1,7 @@
+{% macro errors_box(errors) %}
+{% if errors %}<div class="alert error" role="alert"><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+{% endmacro %}
+{% macro notice_box(notice) %}
+{% if notice %}<p class="alert ok" role="status">{{ notice }}</p>{% endif %}
+{% endmacro %}
+{% macro csrf(session) %}<input type="hidden" name="csrf_token" value="{{ session.csrf_token }}">{% endmacro %}

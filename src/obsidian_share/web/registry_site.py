@@ -11,11 +11,19 @@ from obsidian_share.web.site import SiteSettings, VaultView
 
 class RegistrySiteProvider:
     def __init__(
-        self, registry: VaultRegistry, site: Callable[[], SiteSettings], *, multi_vault: bool = False
+        self,
+        registry: VaultRegistry,
+        site: Callable[[], SiteSettings],
+        *,
+        multi_vault: bool | Callable[[], bool] = False,
     ) -> None:
         self._registry = registry
         self._site = site
-        self.multi_vault = multi_vault
+        self._multi_vault = multi_vault
+
+    @property
+    def multi_vault(self) -> bool:
+        return self._multi_vault() if callable(self._multi_vault) else self._multi_vault
 
     def site(self) -> SiteSettings:
         return self._site()

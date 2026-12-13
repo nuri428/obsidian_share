@@ -1,0 +1,221 @@
+"""Vault administration: every change is persisted to the database AND applied to the live registry.
+
+Ordering rule: when a change needs a (re)built runtime, the runtime is built FIRST and the row is
+written only if that succeeded. The reverse would leave a row that fails to load on every start.
+Notes on disk are never deleted by any operation here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import replace
+from typing import Any
+
+from sqlalchemy import delete, select, update
+
+from obsidian_share.admin.forms import CreateInput, FormError
+from obsidian_share.admin.state import AdminState
+from obsidian_share.db.mapping import row_to_config, rules_of, sync_of, write_rules, write_sync
+from obsidian_share.db.models import Vault
+from obsidian_share.sync.settings import SyncSettings
+from obsidian_share.vault.config import VaultConfig
+from obsidian_share.vault.registry import VaultRegistry
+from obsidian_share.vault.source import SourceError
+from obsidian_share.vault.visibility import PublishRules
+
+log = logging.getLogger(__name__)
+_DUPLICATE = "같은 슬러그의 볼트가 이미 있거나, 다른 볼트의 디렉터리와 겹칩니다"
+
+
+class VaultAdmin:
+    def __init__(self, state: AdminState) -> None:
+        if state.registry is None:
+            raise RuntimeError("the admin console needs a VaultRegistry")
+        self._state = state
+        self.registry: VaultRegistry = state.registry
+
+    # ---- reading ---------------------------------------------------------------------------
+    def list_rows(self) -> list[Vault]:
+        with self._state.sessions() as session:
+            return list(session.scalars(select(Vault).order_by(Vault.slug)))
+
+    def row(self, slug: str) -> Vault | None:
+        with self._state.sessions() as session:
+            return session.scalar(select(Vault).where(Vault.slug == slug))
+
+    def config_of(self, row: Vault) -> tuple[VaultConfig, tuple[str, ...]]:
+        return row_to_config(row, self._state.box)
+
+    def _audit(self, actor: str, action: str, slug: str, ip: str, **detail: Any) -> None:
+        self._state.audit.record(actor, action, target=slug, detail=detail or None, ip=ip)
+
+    # ---- create ------------------------------------------------------------------------------
+    async def create(self, data: CreateInput, *, actor: str, ip: str) -> None:
+        config = VaultConfig(
+            slug=data.slug, name=data.name, source_type=data.source_type, local_path=data.local_path,
+            git_url=data.git_url, branch=data.branch, credential_db_value=data.credential,
+        )
+        try:
+            await self.registry.add(config)
+        except SourceError as exc:
+            raise FormError([exc.public_message]) from None
+        except ValueError:
+            raise FormError([_DUPLICATE]) from None
+        try:
+            await asyncio.to_thread(self._insert, config, data)
+        except Exception:
+            await self.registry.remove(data.slug)
+            raise
+        if data.is_default:
+            await asyncio.to_thread(self._mark_default, data.slug)
+            self.registry.set_default(data.slug)
+        self._audit(actor, "vault.created", data.slug, ip, source_type=data.source_type, credential=bool(data.credential))
+
+    def _insert(self, config: VaultConfig, data: CreateInput) -> None:
+        row = Vault(
+            slug=config.slug, name=config.name, source_type=config.source_type,
+            local_path=str(config.local_path) if config.local_path else None, git_url=config.git_url,
+            branch=config.branch, remote=config.remote,
+            credential_enc=self._state.box.encrypt(data.credential) if data.credential else None,
+        )
+        with self._state.sessions() as session:
+            session.add(row)
+            session.commit()
+
+    # ---- rules / sync settings (operators may do these) -------------------------------------------------
+    def update_rules(self, slug: str, rules: PublishRules, *, actor: str, ip: str) -> list[str]:
+        with self._state.sessions() as session:
+            row = session.scalar(select(Vault).where(Vault.slug == slug))
+            if row is None:
+                raise KeyError(slug)
+            before = rules_of(row)
+            write_rules(row, rules)
+            session.commit()
+        changed = [f for f in ("default_policy", "frontmatter_keys", "public_tags", "private_tags", "include_globs", "exclude_globs") if getattr(before, f) != getattr(rules, f)]
+        if self.registry.get(slug) is not None:
+            self.registry.set_rules(slug, rules)
+        self._audit(actor, "vault.rules_updated", slug, ip, fields=changed)
+        return changed
+
+    def update_sync(self, slug: str, sync: SyncSettings, *, actor: str, ip: str) -> list[str]:
+        with self._state.sessions() as session:
+            row = session.scalar(select(Vault).where(Vault.slug == slug))
+            if row is None:
+                raise KeyError(slug)
+            before = sync_of(row)
+            write_sync(row, sync)
+            session.commit()
+        changed = [f for f in vars(sync) if getattr(before, f) != getattr(sync, f)]
+        if self.registry.get(slug) is not None:
+            self.registry.reconfigure(slug, sync)
+        self._audit(actor, "vault.sync_updated", slug, ip, fields=changed)
+        return changed
+
+    # ---- source (admins only) ----------------------------------------------------------------------------
+    async def update_source(
+        self, slug: str, *, name: str, branch: str, git_url: str | None, local_path: Any,
+        credential: str | None, clear_credential: bool, actor: str, ip: str,
+    ) -> None:
+        row = await asyncio.to_thread(self.row, slug)
+        if row is None:
+            raise KeyError(slug)
+        old, warnings = self.config_of(row)
+        new_credential = None if clear_credential else (credential or old.credential_db_value)
+        new = replace(
+            old, name=name, branch=branch, git_url=git_url,
+            local_path=local_path if old.source_type == "local" else old.local_path,
+            credential_db_value=new_credential,
+        )
+        source_changed = (new.local_path, new.git_url, new.branch, new.credential_db_value) != (
+            old.local_path, old.git_url, old.branch, old.credential_db_value
+        )
+        if source_changed or self.registry.get(slug) is None:
+            try:
+                await self.registry.replace(new, () if credential or clear_credential else warnings)
+            except SourceError as exc:
+                raise FormError([exc.public_message]) from None
+            except ValueError:
+                raise FormError([_DUPLICATE]) from None
+        elif new.name != old.name:
+            self.registry.rename(slug, new.name)
+        await asyncio.to_thread(self._write_source, slug, new, credential, clear_credential)
+        fields = [f for f, a, b in (("name", new.name, old.name), ("branch", new.branch, old.branch), ("git_url", new.git_url, old.git_url), ("local_path", new.local_path, old.local_path)) if a != b]
+        self._audit(actor, "vault.source_updated", slug, ip, fields=fields, credential="set" if credential else "cleared" if clear_credential else None)
+
+    def _write_source(self, slug: str, config: VaultConfig, credential: str | None, clear: bool) -> None:
+        with self._state.sessions() as session:
+            row = session.scalar(select(Vault).where(Vault.slug == slug))
+            if row is None:
+                return
+            row.name, row.branch, row.git_url = config.name, config.branch, config.git_url
+            row.local_path = str(config.local_path) if config.local_path else None
+            if clear:
+                row.credential_enc = None
+            elif credential:
+                row.credential_enc = self._state.box.encrypt(credential)
+            session.commit()
+
+    # ---- enable / default / delete / sync ------------------------------------------------------------------------
+    async def set_enabled(self, slug: str, enabled: bool, *, actor: str, ip: str) -> None:
+        def write() -> bool:
+            with self._state.sessions() as session:
+                result = session.execute(update(Vault).where(Vault.slug == slug).values(enabled=enabled))
+                session.commit()
+                return bool(result.rowcount)
+
+        if not await asyncio.to_thread(write):
+            raise KeyError(slug)
+        if self.registry.get(slug) is not None:
+            await self.registry.set_enabled(slug, enabled)
+        self._audit(actor, "vault.enabled" if enabled else "vault.disabled", slug, ip)
+
+    def _mark_default(self, slug: str) -> None:
+        with self._state.sessions() as session:
+            session.execute(update(Vault).values(is_default=False))
+            session.execute(update(Vault).where(Vault.slug == slug).values(is_default=True))
+            session.commit()
+
+    async def set_default(self, slug: str, *, actor: str, ip: str) -> None:
+        if await asyncio.to_thread(self.row, slug) is None:
+            raise KeyError(slug)
+        await asyncio.to_thread(self._mark_default, slug)
+        self.registry.set_default(slug)
+        self._audit(actor, "vault.default_set", slug, ip)
+
+    async def delete(self, slug: str, confirm: str, *, actor: str, ip: str) -> None:
+        if confirm != slug:
+            raise FormError(["삭제하려면 확인란에 볼트의 슬러그를 정확히 입력하세요"])
+
+        def drop() -> bool:
+            with self._state.sessions() as session:
+                result = session.execute(delete(Vault).where(Vault.slug == slug))
+                session.commit()
+                return bool(result.rowcount)
+
+        await self.registry.remove(slug)
+        if not await asyncio.to_thread(drop):
+            raise KeyError(slug)
+        self._audit(actor, "vault.deleted", slug, ip)
+
+    async def sync_now(self, slug: str, *, actor: str, ip: str) -> str:
+        runtime = self.registry.get(slug)
+        if runtime is None:
+            raise KeyError(slug)
+        if runtime.worker is None:
+            return "read_only"
+        self._audit(actor, "vault.sync_requested", slug, ip)
+        if runtime.loop is not None and runtime.task is not None and not runtime.task.done():
+            runtime.kick()
+            return "kicked"
+        await asyncio.to_thread(runtime.worker.sync_once)
+        return "synced"
+
+    async def test_connection(self, slug: str, url: str, *, actor: str, ip: str) -> tuple[bool, str]:
+        row = await asyncio.to_thread(self.row, slug)
+        if row is None:
+            raise KeyError(slug)
+        config, _ = self.config_of(row)
+        ok, message = await asyncio.to_thread(self.registry.test_connection, config, url or config.git_url or "")
+        self._audit(actor, "vault.connection_tested", slug, ip, ok=ok)
+        return ok, message

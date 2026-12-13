@@ -30,6 +30,9 @@ from obsidian_share.web.site import SiteSettings, StaticSiteProvider, VaultView
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="obsidian-share")
     sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="run the full service (admin console, database, sync) from the environment")
+    run.add_argument("--host", default="127.0.0.1")
+    run.add_argument("--port", type=int, default=8000)
     serve = sub.add_parser("serve", help="serve a local vault as a public read-only site")
     serve.add_argument("--vault", default=os.environ.get("VAULT_PATH"), help="vault directory (or $VAULT_PATH)")
     serve.add_argument("--host", default="127.0.0.1")
@@ -105,8 +108,29 @@ def build_registry(args: argparse.Namespace) -> tuple[VaultRegistry, RegistrySit
     return registry, RegistrySiteProvider(registry, lambda: _site(args))
 
 
+def run_service(args: argparse.Namespace) -> None:
+    """The production entry point: settings come from the environment / .env (SECRET_KEY, DATA_DIR,
+    BASE_URL, SETUP_TOKEN, VAULTS_ROOT, VAULT_PATH). Always ONE worker: the index and the sync
+    loops live in this process."""
+    import uvicorn
+    from pydantic import ValidationError
+
+    from obsidian_share.app_factory import create_production_app
+    from obsidian_share.core.config import AppSettings
+
+    try:
+        settings = AppSettings()  # type: ignore[call-arg]
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        raise SystemExit(f"invalid configuration: {problems}") from None
+    uvicorn.run(create_production_app(settings), host=args.host, port=args.port, workers=1)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.command == "run":
+        run_service(args)
+        return
     if args.command != "serve":
         sys.exit(2)
     if not args.vault:

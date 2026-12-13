@@ -19,11 +19,12 @@ import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
 from obsidian_share.sync.credentials import DEFAULT_SECRETS_DIR, resolve_credential
-from obsidian_share.sync.gitcmd import GitRunner, host_of, validate_remote_url
+from obsidian_share.sync.gitcmd import GitError, GitRunner, host_of, validate_remote_url
 from obsidian_share.sync.repo import GitRepo, RemoteAuth
 from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.sync.worker import SyncWorker
@@ -31,6 +32,7 @@ from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
 from obsidian_share.vault.runtime import RuntimeStatus, VaultRuntime
 from obsidian_share.vault.source import SourceError, resolve_source
+from obsidian_share.vault.visibility import PublishRules
 
 log = logging.getLogger(__name__)
 SYNC_THREADS = 8
@@ -88,16 +90,26 @@ class VaultRegistry:
         )
         return RemoteAuth(credential, host) if credential else None
 
+    @property
+    def url_validator(self) -> Callable[[str], str]:
+        return self._url_validator
+
+    def credential_source(self, config: VaultConfig, url: str | None) -> str | None:
+        """Where the credential for this vault would come from (never the credential itself)."""
+        auth = self.auth_for(config, url or config.git_url)
+        return auth.credential.source if auth else None
+
     # ---- building ------------------------------------------------------------------
-    def build(self, config: VaultConfig) -> VaultRuntime:
+    def build(self, config: VaultConfig, warnings: tuple[str, ...] = ()) -> VaultRuntime:
         """Blocking: may clone and always builds the index. Raises SourceError if the vault
-        cannot be loaded at all; otherwise returns a runtime (possibly read-only)."""
+        cannot be loaded at all; otherwise returns a runtime (possibly read-only). ``warnings``
+        are admin-facing notes from the caller (e.g. an unreadable stored credential)."""
         with self._lock:
             if config.slug in self._building:
                 raise ValueError(f"vault '{config.slug}' is already being loaded")
             self._building.add(config.slug)
         try:
-            runtime = self._build(config)
+            runtime = self._build(config, warnings)
         except SourceError as exc:
             self._failures[config.slug] = exc.public_message
             raise
@@ -107,7 +119,7 @@ class VaultRegistry:
         self._failures.pop(config.slug, None)
         return runtime
 
-    def _build(self, config: VaultConfig) -> VaultRuntime:
+    def _build(self, config: VaultConfig, extra: tuple[str, ...]) -> VaultRuntime:
         runner = self._runner_factory(config.slug)
         clone_auth = self.auth_for(config, config.git_url) if config.source_type == "clone" else None
         source = resolve_source(
@@ -122,7 +134,7 @@ class VaultRegistry:
         if blocking:
             log.warning("vault %s is read-only: %s", config.slug, "; ".join(blocking))
             index = VaultIndex.build(source.root, config.rules)
-            return VaultRuntime(config, source.root, index, None, None, source.report.warnings, "; ".join(blocking))
+            return VaultRuntime(config, source.root, index, None, None, (*source.report.warnings, *extra), "; ".join(blocking))
 
         # The remote recorded NOW is the only one credentials may ever be released to, and any later
         # change of it in .git/config makes preflight refuse to run (hostile_config).
@@ -139,7 +151,7 @@ class VaultRegistry:
             label=config.slug,
             last_head=head,
         )
-        return VaultRuntime(config, source.root, index, repo, worker, source.report.warnings)
+        return VaultRuntime(config, source.root, index, repo, worker, (*source.report.warnings, *extra))
 
     # ---- registration ----------------------------------------------------------------
     def _check_free(self, config: VaultConfig) -> None:
@@ -158,9 +170,9 @@ class VaultRegistry:
             self._runtimes = MappingProxyType({**self._runtimes, slug: runtime})
         return runtime
 
-    def add_blocking(self, config: VaultConfig) -> VaultRuntime:
+    def add_blocking(self, config: VaultConfig, warnings: tuple[str, ...] = ()) -> VaultRuntime:
         self._check_free(config)
-        runtime = self.register(self.build(config))
+        runtime = self.register(self.build(config, warnings))
         if self._started:
             runtime.start(self._executor)
         return runtime
@@ -168,19 +180,19 @@ class VaultRegistry:
     def _slug_lock(self, slug: str) -> asyncio.Lock:
         return self._slug_locks.setdefault(slug, asyncio.Lock())
 
-    async def add(self, config: VaultConfig) -> VaultRuntime:
+    async def add(self, config: VaultConfig, warnings: tuple[str, ...] = ()) -> VaultRuntime:
         async with self._slug_lock(config.slug):
             self._check_free(config)
-            runtime = self.register(await asyncio.to_thread(self.build, config))
+            runtime = self.register(await asyncio.to_thread(self.build, config, warnings))
             if self._started:
                 runtime.start(self._executor)
             return runtime
 
-    async def replace(self, config: VaultConfig) -> VaultRuntime:
+    async def replace(self, config: VaultConfig, warnings: tuple[str, ...] = ()) -> VaultRuntime:
         """Rebuild a vault and swap it in atomically (hot reload after a SOURCE change; use
         ``reconfigure`` for sync settings, which does not rebuild the index)."""
         async with self._slug_lock(config.slug):
-            new = await asyncio.to_thread(self.build, config)
+            new = await asyncio.to_thread(self.build, config, warnings)
             with self._lock:
                 old = self._runtimes.get(config.slug)
                 self._runtimes = MappingProxyType({**self._runtimes, config.slug: new})
@@ -200,6 +212,50 @@ class VaultRegistry:
             if old is not None:
                 await old.stop()
 
+    def _runtime(self, slug: str) -> VaultRuntime:
+        runtime = self._runtimes.get(slug)
+        if runtime is None:
+            raise KeyError(slug)
+        return runtime
+
+    def set_rules(self, slug: str, rules: PublishRules) -> None:
+        """Apply publish rules to a live vault (one new index snapshot, no rebuild)."""
+        self._runtime(slug).set_rules(rules)
+
+    def set_default(self, slug: str | None) -> None:
+        self._configured_default = slug
+
+    def rename(self, slug: str, name: str) -> None:
+        runtime = self._runtime(slug)
+        runtime.config = replace(runtime.config, name=name)
+
+    async def set_enabled(self, slug: str, enabled: bool) -> None:
+        """Show/hide a vault and start/stop its sync without rebuilding anything."""
+        runtime = self._runtime(slug)
+        runtime.config = replace(runtime.config, enabled=enabled)
+        if not enabled:
+            await runtime.stop()
+        elif self._started:
+            runtime.start(self._executor)
+
+    def test_connection(self, config: VaultConfig, url: str) -> tuple[bool, str]:
+        """Blocking ``git ls-remote``. The message is deliberately generic: git's own error text
+        would turn this button into a probe of internal hosts."""
+        try:
+            validated = self._url_validator(url)
+        except ValueError as exc:
+            return False, f"저장소 주소를 사용할 수 없습니다: {exc}"
+        auth = self.auth_for(config, validated)
+        try:
+            result = self._runner_factory(config.slug).run(
+                None, "ls-remote", "--heads", "--", validated,
+                credential=auth.credential if auth else None, pin_host=auth.host if auth else None, timeout=20,
+            )
+        except GitError:
+            return False, "연결할 수 없습니다. 주소, 접근 토큰, 네트워크를 확인하세요."
+        heads = len([line for line in result.stdout.splitlines() if line.strip()])
+        return True, f"연결 성공 (브랜치 {heads}개)"
+
     def reconfigure(self, slug: str, sync: SyncSettings) -> None:
         """Hot-reload sync settings (interval, owner, retries) without touching the index."""
         runtime = self._runtimes.get(slug)
@@ -213,6 +269,9 @@ class VaultRegistry:
 
     def runtimes(self) -> list[VaultRuntime]:
         return list(self._runtimes.values())
+
+    def record_failure(self, slug: str, message: str) -> None:
+        self._failures[slug] = message
 
     def failures(self) -> dict[str, str]:
         """Vaults that could not be loaded at all, with the admin-safe reason (for the dashboard)."""

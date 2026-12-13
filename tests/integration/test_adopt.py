@@ -31,7 +31,7 @@ def test_clean_clone_is_adoptable(setup):
 def test_remote_mismatch_blocks_adoption(setup):
     runner, repo, _origin = setup
     report = inspect_repo(runner, repo, expected_remote="https://github.com/other/repo.git")
-    assert not report.ok and any("remote" in b for b in report.blocking)
+    assert not report.ok and any("원격" in b for b in report.blocking)
 
 
 @pytest.mark.parametrize(
@@ -101,7 +101,7 @@ def test_existing_hooks_and_submodules_warn(setup):
     report = inspect_repo(runner, repo)
     joined = " ".join(report.warnings).lower()
     assert report.ok
-    assert "pre-commit" in joined and "pre-push.sample" not in joined and "submodule" in joined
+    assert "pre-commit" in joined and "pre-push.sample" not in joined and "서브모듈" in joined
 
 
 def test_alternates_file_blocks_adoption(setup):

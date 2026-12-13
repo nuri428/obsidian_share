@@ -18,6 +18,7 @@ from obsidian_share.sync.worker import SyncWorker
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
 from obsidian_share.vault.paths import ensure_note_path
+from obsidian_share.vault.visibility import PublishRules
 
 log = logging.getLogger(__name__)
 STOP_TIMEOUT = 30.0
@@ -85,11 +86,11 @@ class VaultRuntime:
         under the server's credential.
         """
         if self.closed:
-            raise RuntimeClosedError("this vault was reloaded or shut down; retry with a fresh handle")
+            raise RuntimeClosedError("이 볼트는 다시 불러왔거나 종료되었습니다. 새 핸들로 다시 시도하세요")
         if not self.config.enabled:
-            raise ReadOnlyVaultError("this vault is disabled")
+            raise ReadOnlyVaultError("이 볼트는 비활성화되어 있습니다")
         if self.worker is None:
-            raise ReadOnlyVaultError(self.read_only_reason or "this vault is read-only")
+            raise ReadOnlyVaultError(self.read_only_reason or "이 볼트는 읽기 전용입니다")
         rels = [ensure_note_path(p) for p in paths]
         sha = self.worker.commit(rels, message, author=author, write=write)
         if sha is not None and self.loop is not None:
@@ -107,6 +108,11 @@ class VaultRuntime:
         """``commit`` on the sync executor, so a slow network push can never block the event loop."""
         call = partial(self.commit, paths, message, author=author, write=write)
         return await asyncio.get_running_loop().run_in_executor(self._executor, call)
+
+    def set_rules(self, rules: PublishRules) -> None:
+        """Apply new publish rules live: re-evaluates visibility in one new snapshot, no rebuild."""
+        self.config = replace(self.config, rules=rules)
+        self.index.set_rules(rules)
 
     def kick(self) -> None:
         """Ask the background loop to sync now (webhook / 'sync now')."""

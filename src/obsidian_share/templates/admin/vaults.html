@@ -1,0 +1,36 @@
+{% extends "admin/base.html" %}
+{% from "admin/_macros.html" import notice_box %}
+{% block title %}볼트{% endblock %}
+{% block content %}
+<h1>볼트</h1>
+{{ notice_box(notice) }}
+<p>{% if is_admin %}<a class="btn primary" href="/admin/vaults/new">새 볼트</a>{% endif %}</p>
+<section class="card">
+  {% if rows %}
+  <table class="table">
+    <thead><tr><th>이름</th><th>소스</th><th>노트</th><th>상태</th><th>공개 사이트</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+      {% set s = statuses.get(r.slug) %}
+      <tr>
+        <td><a href="/admin/vaults/{{ r.slug }}">{{ r.name }}</a> <span class="muted small">({{ r.slug }})</span>{% if r.is_default %} <span class="badge ok">기본</span>{% endif %}</td>
+        <td>{{ '로컬 경로' if r.source_type == 'local' else 'Git 복제' }}</td>
+        <td>{{ s.notes if s else '-' }}</td>
+        <td>
+          {% if not s %}<span class="badge warn">불러오지 못함</span>
+          {% elif s.read_only_reason %}<span class="badge warn">읽기 전용</span>
+          {% elif s.sync %}<span class="badge {{ 'ok' if s.sync.state in ('ok', 'idle') else 'warn' }}">{{ s.sync.state }}</span>
+          {% else %}-{% endif %}
+        </td>
+        <td>{{ '공개 중' if r.enabled else '숨김' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">아직 등록된 볼트가 없습니다.</p>{% endif %}
+  {% if failures %}
+  <h3>불러오지 못한 볼트</h3>
+  <ul>{% for slug, reason in failures.items() %}<li><a href="/admin/vaults/{{ slug }}"><code>{{ slug }}</code></a> — {{ reason }}</li>{% endfor %}</ul>
+  {% endif %}
+</section>
+{% endblock %}

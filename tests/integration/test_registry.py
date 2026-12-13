@@ -94,13 +94,13 @@ def test_a_plain_directory_is_served_read_only(tmp_path, registry):
     (path / "n.md").write_text(PUBLIC + "x\n")
     runtime = registry.add_blocking(local("plain", path))
     assert runtime.index.paths() == ["n.md"] and not runtime.sync_enabled
-    assert "not a git repository" in runtime.read_only_reason
+    assert "git 저장소가 아닙니다" in runtime.read_only_reason
 
 
 def test_remote_mismatch_is_read_only_and_never_overwritten(tmp_path, runner, origin, registry):
     path = adopt_dir(tmp_path, runner, origin)
     runtime = registry.add_blocking(local("main", path, git_url="https://github.com/other/repo.git"))
-    assert not runtime.sync_enabled and "remote URL differs" in runtime.read_only_reason
+    assert not runtime.sync_enabled and "원격 URL이 설정된 값과 다릅니다" in runtime.read_only_reason
     assert (path / "a.md").exists()
 
 
@@ -158,7 +158,7 @@ def test_existing_clone_with_a_different_remote_is_not_overwritten(tmp_path, run
         runner_factory=lambda _s: make_runner(tmp_path), url_validator=lambda u: u, env={},
     )
     runtime = again.add_blocking(clone_config("main", other))
-    assert not runtime.sync_enabled and "remote URL differs" in runtime.read_only_reason
+    assert not runtime.sync_enabled and "원격 URL이 설정된 값과 다릅니다" in runtime.read_only_reason
     assert (tmp_path / "data" / "vaults" / "main" / "a.md").exists()
 
 

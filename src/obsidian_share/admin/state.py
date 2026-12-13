@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from obsidian_share.admin.audit import AuditService
 from obsidian_share.admin.auth import AuthService
+from obsidian_share.admin.site_store import SiteStore
 from obsidian_share.core.config import AppSettings
 from obsidian_share.core.crypto import SecretBox
 from obsidian_share.db.session import make_engine, make_session_factory
@@ -26,6 +27,7 @@ class AdminState:
     audit: AuditService
     box: SecretBox
     site: Callable[[], SiteSettings]
+    site_store: SiteStore
     registry: VaultRegistry | None = None
 
     @classmethod
@@ -33,11 +35,12 @@ class AdminState:
         cls,
         settings: AppSettings,
         *,
-        site: Callable[[], SiteSettings],
+        site: Callable[[], SiteSettings] | None = None,
         registry: VaultRegistry | None = None,
     ) -> AdminState:
         engine = make_engine(settings.db_url)
         factory = make_session_factory(engine)
+        site_store = SiteStore(factory)
         previous = [key.get_secret_value() for key in settings.secret_key_previous]
         return cls(
             settings=settings,
@@ -46,7 +49,8 @@ class AdminState:
             auth=AuthService(factory, settings),
             audit=AuditService(factory),
             box=SecretBox(settings.secret_key.get_secret_value(), previous),
-            site=site,
+            site=site or site_store.get,
+            site_store=site_store,
             registry=registry,
         )
 

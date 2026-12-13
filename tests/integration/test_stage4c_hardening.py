@@ -80,7 +80,7 @@ def test_credential_stays_pinned_to_the_adopted_host_when_the_config_is_edited(t
     after = runtime.worker._auth()
     assert after is not None and after.host == "github.com", "the pin must not follow the live config"
     problems = runtime.repo.preflight().problems
-    assert any(p.code == "hostile_config" and "remote URL differs" in p.message for p in problems)
+    assert any(p.code == "hostile_config" and "원격 URL이 설정된 값과 다릅니다" in p.message for p in problems)
     assert runtime.worker.sync_once().outcome == "blocked"
 
 
@@ -280,7 +280,7 @@ def test_failed_loads_are_remembered_for_the_dashboard_and_cleared_on_success(tm
     registry = new_registry(tmp_path)
     with pytest.raises(SourceError):
         registry.add_blocking(local("main", tmp_path / "vaults" / "missing"))
-    assert "does not exist" in registry.failures()["main"]
+    assert "볼트 디렉터리가 없습니다" in registry.failures()["main"]
     assert registry.runtimes() == []
     registry.add_blocking(local("main", adopt_dir(tmp_path, runner, origin)))
     assert "main" not in registry.failures()

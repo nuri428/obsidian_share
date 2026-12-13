@@ -29,7 +29,7 @@ def test_sync_mode_on_a_plain_directory_is_served_read_only(tmp_path, capsys):
     registry, provider = build_registry(args)
     runtime = registry.get("main")
     assert runtime is not None and not runtime.sync_enabled
-    assert "not a git repository" in capsys.readouterr().err
+    assert "git 저장소가 아닙니다" in capsys.readouterr().err
     with TestClient(create_app(provider, lifespan_hooks=registry)) as client:
         assert client.get("/n/Home").status_code == 200
 

@@ -395,7 +395,7 @@ def test_remote_url_change_after_adoption_is_caught(tmp_path, runner, origin):
     assert repo.preflight().ok
     runner.run(path, "remote", "set-url", "origin", "https://evil.example.com/x.git")
     problems = repo.preflight().problems
-    assert any(p.code == "hostile_config" and "remote URL differs" in p.message for p in problems)
+    assert any(p.code == "hostile_config" and "원격 URL이 설정된 값과 다릅니다" in p.message for p in problems)
     assert repo.push().status == "blocked" and repo.pull().status == "blocked"
 
 

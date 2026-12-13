@@ -42,14 +42,14 @@ log = logging.getLogger(__name__)
 
 DEFAULT_COMMIT_TIMEOUT = 30.0
 _ATTENTION = {
-    "blocked_dirty": "pull skipped: local changes overlap incoming changes",
-    "diverged_dirty": "pull skipped: history diverged while the working tree has local changes",
-    "conflict": "pull skipped: local and remote edits conflict and need to be resolved in git",
+    "blocked_dirty": "가져오기를 건너뜀: 로컬 변경이 들어오는 변경과 겹칩니다",
+    "diverged_dirty": "가져오기를 건너뜀: 이력이 갈라졌고 작업 트리에 로컬 변경이 있습니다",
+    "conflict": "가져오기를 건너뜀: 로컬과 원격 편집이 충돌하여 git에서 직접 해결해야 합니다",
 }
 _REMOTE_ERRORS = {
-    "auth": "authentication failed: check the access token",
-    "network": "could not reach the remote repository",
-    "error": "sync failed: git could not update the repository",
+    "auth": "인증 실패: 접근 토큰을 확인하세요",
+    "network": "원격 저장소에 연결할 수 없습니다",
+    "error": "동기화 실패: git이 저장소를 갱신하지 못했습니다",
 }
 _APPLIED = ("fast_forwarded", "rebased")
 _UNSET = object()
@@ -160,10 +160,10 @@ class SyncWorker:
     @contextmanager
     def _write_locks(self, timeout: float) -> Iterator[None]:
         if not self._op_lock.acquire(timeout=timeout):
-            raise SyncBusyError("another operation on this vault is still running")
+            raise SyncBusyError("이 볼트의 다른 작업이 아직 진행 중입니다")
         try:
             if not self.index.write_lock.acquire(timeout=timeout):
-                raise SyncBusyError("the index is busy")
+                raise SyncBusyError("인덱스가 사용 중입니다")
             try:
                 yield
             finally:
@@ -213,7 +213,7 @@ class SyncWorker:
             return self._blocked(exc.problems)
         except GitError as exc:
             log.warning("sync failed: %s", exc.detail or exc.public_message)
-            return self._finish("error", f"sync failed: {exc.public_message}")
+            return self._finish("error", f"동기화 실패: {exc.public_message}")
 
     def record_failure(self, message: str) -> None:
         """Surface an unexpected crash of the sync machinery in the vault's status."""
@@ -324,12 +324,12 @@ class SyncWorker:
                 self._push_requested = False
                 return None
             if result.status == "auth":
-                return self._finish("error", "authentication failed: check the access token")
+                return self._finish("error", "인증 실패: 접근 토큰을 확인하세요")
             if result.status == "blocked":
                 return self._blocked(result.problems)
             if result.status != "rejected":
                 log.warning("push failed: %s", result.detail)
-                return self._finish("error", "push failed")
+                return self._finish("error", "push 실패")
             if attempt == attempts - 1:
                 break
             self._sleep(self.settings.retry_backoff * (2**attempt))
@@ -338,11 +338,11 @@ class SyncWorker:
                 if (report := self._pull_problem(pull)) is not None:
                     return report
                 self._apply(pull)
-        return self._finish("attention", "push rejected repeatedly: the remote keeps changing")
+        return self._finish("attention", "push가 반복해서 거부되었습니다: 원격이 계속 바뀌고 있습니다")
 
     def _blocked(self, problems: Sequence[Problem]) -> SyncReport:
-        reasons = "; ".join(p.message for p in problems) or "unknown problem"
-        return self._finish("blocked", f"repository is not in a state the server can sync: {reasons}")
+        reasons = "; ".join(p.message for p in problems) or "알 수 없는 문제"
+        return self._finish("blocked", f"저장소가 서버가 동기화할 수 있는 상태가 아닙니다: {reasons}")
 
     def _log_transition(self, before: SyncStatus, after: SyncStatus) -> None:
         """Say so when a vault goes stale or recovers, but only on a change: the loop retries

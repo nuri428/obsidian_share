@@ -1,0 +1,35 @@
+{% extends "admin/base.html" %}
+{% from "admin/_macros.html" import errors_box, csrf %}
+{% block title %}새 볼트{% endblock %}
+{% block content %}
+<h1>새 볼트</h1>
+{{ errors_box(errors) }}
+<section class="card narrow">
+  <form method="post" action="/admin/vaults">
+    {{ csrf(session) }}
+    <label>슬러그 (URL과 폴더 이름에 쓰입니다. 영소문자·숫자·-)
+      <input name="slug" value="{{ v.slug or '' }}" required maxlength="41" pattern="[a-z0-9][a-z0-9-]*">
+    </label>
+    <label>표시 이름 <input name="name" value="{{ v.name or '' }}" required maxlength="100"></label>
+    <label>소스 종류
+      <select name="source_type">
+        <option value="local" {{ 'selected' if v.source_type != 'clone' }}>이미 있는 폴더 사용 (제자리 채택)</option>
+        <option value="clone" {{ 'selected' if v.source_type == 'clone' }}>Git 저장소를 복제</option>
+      </select>
+    </label>
+    <label>로컬 경로 (절대 경로, 허용된 디렉터리 안)
+      <input name="local_path" value="{{ v.local_path or '' }}" placeholder="/vaults/my-vault">
+    </label>
+    <label>Git 저장소 주소 (https:// 또는 ssh)
+      <input name="git_url" value="{{ v.git_url or '' }}" placeholder="https://github.com/me/vault.git" autocomplete="off">
+    </label>
+    <label>브랜치 <input name="branch" value="{{ v.branch or 'main' }}" maxlength="100"></label>
+    <label>접근 토큰 (https 저장소에 필요하면 입력, 암호화되어 저장됩니다)
+      <input type="password" name="credential" autocomplete="off" maxlength="500">
+    </label>
+    <label class="check"><input type="checkbox" name="is_default" {{ 'checked' if v.is_default }}> 기본 볼트로 지정</label>
+    <button class="btn primary" type="submit">만들기</button>
+    <a class="btn" href="/admin/vaults">취소</a>
+  </form>
+</section>
+{% endblock %}

@@ -1,0 +1,122 @@
+{% extends "admin/base.html" %}
+{% from "admin/_macros.html" import errors_box, notice_box, csrf %}
+{% block title %}{{ row.name }}{% endblock %}
+{% block content %}
+<p class="small"><a href="/admin/vaults">← 볼트 목록</a></p>
+<h1>{{ row.name }} <span class="muted small">({{ row.slug }})</span></h1>
+{{ notice_box(notice) }}{{ errors_box(errors) }}
+
+<section class="card">
+  <h2>상태</h2>
+  {% if not runtime_loaded %}
+    <p class="alert error">이 볼트를 불러오지 못했습니다: {{ failure or '알 수 없는 오류' }}</p>
+  {% elif status %}
+    <table class="table small">
+      <tr><th>노트 수</th><td>{{ status.notes }}</td></tr>
+      <tr><th>공개 사이트</th><td>{{ '공개 중' if row.enabled else '숨김' }}{% if is_default_vault %} · 기본 볼트{% endif %}</td></tr>
+      <tr><th>동기화</th><td>
+        {% if status.read_only_reason %}<span class="badge warn">읽기 전용</span> {{ status.read_only_reason }}
+        {% elif status.sync %}<span class="badge {{ 'ok' if status.sync.state in ('ok', 'idle') else 'warn' }}">{{ status.sync.state }}</span>
+          미반영 커밋 {{ status.sync.unpushed }}{% if status.sync.last_error %} — {{ status.sync.last_error }}{% endif %}
+        {% else %}-{% endif %}</td></tr>
+      <tr><th>자격증명</th><td>{{ {'secret': 'Docker secret', 'env': '환경변수', 'db': 'DB(암호화)'}.get(credential_source, '없음') }}</td></tr>
+    </table>
+    {% for w in status.warnings %}<p class="muted small">⚠ {{ w }}</p>{% endfor %}
+  {% endif %}
+  {% for w in extra_warnings %}<p class="muted small">⚠ {{ w }}</p>{% endfor %}
+  <form method="post" action="/admin/vaults/{{ row.slug }}/sync-now" class="inline">{{ csrf(session) }}<button class="btn" type="submit">지금 동기화</button></form>
+</section>
+
+<section class="card">
+  <h2>공개 규칙</h2>
+  <p class="muted small">우선순위: ① <code>publish: false</code> ② 비공개 태그 ③ 제외 패턴 → 비공개 / ④ <code>publish: true</code> ⑤ 공개 태그 ⑥ 공개 패턴 → 공개 / 나머지는 기본 정책. 충돌하면 항상 비공개가 이깁니다. MCP는 이 규칙과 무관하게 모든 노트를 읽고 씁니다.</p>
+  <form method="post" action="/admin/vaults/{{ row.slug }}/rules">
+    {{ csrf(session) }}
+    <label>기본 정책
+      <select name="default_policy">
+        <option value="opt_in" {{ 'selected' if v.default_policy == 'opt_in' }}>비공개가 기본 (표시한 노트만 공개) — 권장</option>
+        <option value="opt_out" {{ 'selected' if v.default_policy == 'opt_out' }} {{ 'disabled' if not is_admin and v.default_policy != 'opt_out' }}>공개가 기본 (표시한 노트만 비공개) — 관리자 전용</option>
+      </select>
+    </label>
+    {% if is_admin %}<label class="check"><input type="checkbox" name="confirm_opt_out"> '공개가 기본'은 규칙이 없는 모든 노트를 공개한다는 것을 이해했습니다</label>{% endif %}
+    <label>공개 여부 frontmatter 키 (쉼표 구분) <input name="frontmatter_keys" value="{{ v.frontmatter_keys }}"></label>
+    <label>공개 태그 <input name="public_tags" value="{{ v.public_tags }}"></label>
+    <label>비공개 태그 <input name="private_tags" value="{{ v.private_tags }}"></label>
+    <label>공개 경로 패턴 (한 줄에 하나, 예: <code>blog/**</code>) <textarea name="include_globs" rows="3">{{ v.include_globs }}</textarea></label>
+    <label>제외 경로 패턴 (항상 비공개) <textarea name="exclude_globs" rows="3">{{ v.exclude_globs }}</textarea></label>
+    <button class="btn" type="submit" formaction="/admin/vaults/{{ row.slug }}/rules/preview">저장 전 미리보기</button>
+    <button class="btn primary" type="submit">저장하고 적용</button>
+  </form>
+  {% if preview %}
+  <div class="card">
+    <h3>미리보기 결과</h3>
+    <p>전체 {{ preview.total }}개 중 적용 후 공개 {{ preview.public_after }}개</p>
+    <h3>공개로 바뀝니다 ({{ preview.to_public|length }})</h3>
+    <ul class="small">{% for r in preview.to_public %}<li>{{ r.title }} <span class="muted">{{ r.path }} — {{ r.after.reason }}</span></li>{% else %}<li class="muted">없음</li>{% endfor %}</ul>
+    <h3>비공개로 바뀝니다 ({{ preview.to_private|length }})</h3>
+    <ul class="small">{% for r in preview.to_private %}<li>{{ r.title }} <span class="muted">{{ r.path }} — {{ r.after.reason }}</span></li>{% else %}<li class="muted">없음</li>{% endfor %}</ul>
+    {% if preview.truncated %}<p class="muted small">목록은 일부만 표시했습니다.</p>{% endif %}
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>동기화 설정</h2>
+  <form method="post" action="/admin/vaults/{{ row.slug }}/sync-settings">
+    {{ csrf(session) }}
+    <label>동기화 주체
+      <select name="sync_owner">
+        <option value="server" {{ 'selected' if v.sync_owner == 'server' }}>서버 (가져오기·push를 서버가 수행)</option>
+        <option value="external" {{ 'selected' if v.sync_owner == 'external' }}>외부 (Obsidian Git 등이 수행, 서버는 따라가기만)</option>
+      </select>
+    </label>
+    <label>가져오기 주기(초) <input name="pull_interval" value="{{ v.pull_interval }}"></label>
+    <label>push 지연(초) <input name="push_debounce" value="{{ v.push_debounce }}"></label>
+    <label class="check"><input type="checkbox" name="auto_push" {{ 'checked' if v.auto_push }}> 자동 push</label>
+    <label>push 최대 시도 <input name="max_push_attempts" value="{{ v.max_push_attempts }}"></label>
+    <label>재시도 대기 기준(초) <input name="retry_backoff" value="{{ v.retry_backoff }}"></label>
+    <label>삭제 허용 비율 (한 커밋에서 이 비율을 넘는 삭제는 거부) <input name="max_delete_ratio" value="{{ v.max_delete_ratio }}"></label>
+    <label>삭제 가드 적용 최소 파일 수 <input name="min_files_for_delete_guard" value="{{ v.min_files_for_delete_guard }}"></label>
+    <button class="btn primary" type="submit">저장</button>
+  </form>
+</section>
+
+{% if is_admin %}
+<section class="card">
+  <h2>소스 (관리자 전용)</h2>
+  <form method="post" action="/admin/vaults/{{ row.slug }}/source">
+    {{ csrf(session) }}
+    <label>이름 <input name="name" value="{{ v.name }}" required maxlength="100"></label>
+    {% if row.source_type == 'local' %}<label>로컬 경로 <input name="local_path" value="{{ v.local_path }}"></label>{% endif %}
+    <label>Git 저장소 주소 <input name="git_url" value="{{ v.git_url }}" autocomplete="off"></label>
+    <label>브랜치 <input name="branch" value="{{ v.branch }}"></label>
+    <label>접근 토큰 {% if has_stored_credential %}(저장됨 — 비워 두면 유지){% endif %}
+      <input type="password" name="credential" autocomplete="off" maxlength="500" placeholder="{{ '••••••••' if has_stored_credential else '' }}">
+    </label>
+    {% if has_stored_credential %}<label class="check"><input type="checkbox" name="clear_credential"> 저장된 토큰 삭제</label>{% endif %}
+    <button class="btn primary" type="submit">저장</button>
+    <button class="btn" type="submit" formaction="/admin/vaults/{{ row.slug }}/test-connection">연결 테스트</button>
+  </form>
+  {% if connection %}<p class="alert {{ 'ok' if connection[0] else 'error' }}" role="status">{{ connection[1] }}</p>{% endif %}
+</section>
+
+<section class="card">
+  <h2>관리 (관리자 전용)</h2>
+  <form method="post" action="/admin/vaults/{{ row.slug }}/enabled" class="inline">
+    {{ csrf(session) }}
+    {% if row.enabled %}<button class="btn" type="submit">비활성화 (공개 사이트에서 숨기고 동기화 중지)</button>
+    {% else %}<input type="hidden" name="enabled" value="on"><button class="btn" type="submit">활성화</button>{% endif %}
+  </form>
+  {% if not is_default_vault %}
+  <form method="post" action="/admin/vaults/{{ row.slug }}/default" class="inline">{{ csrf(session) }}<button class="btn" type="submit">기본 볼트로 지정</button></form>
+  {% endif %}
+  <h3>삭제</h3>
+  <p class="muted small">설정과 토큰의 볼트 범위만 삭제합니다. 디스크의 노트 파일은 지우지 않습니다.</p>
+  <form method="post" action="/admin/vaults/{{ row.slug }}/delete">
+    {{ csrf(session) }}
+    <label>확인을 위해 슬러그 <code>{{ row.slug }}</code> 를 입력하세요 <input name="confirm_slug" autocomplete="off"></label>
+    <button class="btn danger" type="submit">볼트 삭제</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,26 @@
+{% extends "admin/base.html" %}
+{% from "admin/_macros.html" import errors_box, notice_box, csrf %}
+{% block title %}테마{% endblock %}
+{% block content %}
+<h1>테마</h1>
+{{ notice_box(notice) }}{{ errors_box(errors) }}
+<section class="card narrow">
+  <form method="post" action="/admin/theme">
+    {{ csrf(session) }}
+    <label>사이트 이름 <input name="site_title" value="{{ v.site_title }}" required maxlength="100"></label>
+    <label>프리셋
+      <select name="preset">{% for p in presets %}<option value="{{ p }}" {{ 'selected' if v.preset == p }}>{{ p }}</option>{% endfor %}</select>
+    </label>
+    <label>강조색 <input type="color" name="accent_color" value="{{ v.accent_color }}"></label>
+    <label>기본 모드
+      <select name="default_mode">{% for m, label in (('system','시스템 설정 따름'),('light','라이트'),('dark','다크')) %}<option value="{{ m }}" {{ 'selected' if v.default_mode == m }}>{{ label }}</option>{% endfor %}</select>
+    </label>
+    <label>푸터 문구 <input name="footer_text" value="{{ v.footer_text }}" maxlength="300"></label>
+    <label>로고 주소 (/static/… 또는 https://…) <input name="logo_url" value="{{ v.logo_url }}" maxlength="500"></label>
+    {% if is_admin %}
+    <label class="check"><input type="checkbox" name="multi_vault" {{ 'checked' if v.multi_vault }}> 다중 볼트 모드 (/v/슬러그/…, 홈에 볼트 목록 표시)</label>
+    {% endif %}
+    <button class="btn primary" type="submit">저장</button>
+  </form>
+</section>
+{% endblock %}

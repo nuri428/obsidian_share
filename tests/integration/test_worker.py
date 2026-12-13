@@ -153,7 +153,7 @@ def test_push_retries_are_capped_and_back_off_exponentially(env):
     script = ScriptedPush(env.repo, ["rejected"] * 10)
     report = env.worker.sync_once()
     assert script.calls == 3 and report.outcome == "attention"
-    assert env.worker.status().state == "attention" and "rejected" in env.worker.status().last_error
+    assert env.worker.status().state == "attention" and "거부" in env.worker.status().last_error
     assert env.sleeps == sorted(env.sleeps) and len(set(env.sleeps)) == len(env.sleeps)
 
 
@@ -163,7 +163,7 @@ def test_auth_failure_is_not_retried(env):
     script = ScriptedPush(env.repo, ["auth"])
     report = env.worker.sync_once()
     assert script.calls == 1 and env.sleeps == []
-    assert report.outcome == "error" and "authentication" in env.worker.status().last_error.lower()
+    assert report.outcome == "error" and "인증" in env.worker.status().last_error
 
 
 def test_unknown_push_error_stops_without_retry(env):
@@ -187,7 +187,7 @@ def test_overlapping_local_edit_skips_the_pull_and_says_why(env, plugin, runner)
     version = env.index.version
     report = env.worker.sync_once()
     assert report.outcome == "attention" and env.worker.status().state == "attention"
-    assert "local changes" in env.worker.status().last_error
+    assert "로컬 변경" in env.worker.status().last_error
     assert (env.path / "a.md").read_text() == PUBLIC + "my open edit\n"
     assert env.index.version == version
 
@@ -199,7 +199,7 @@ def test_conflicting_history_needs_attention_and_is_left_intact(env, plugin, run
     before = head(runner, env.path)
     assert env.worker.sync_once().outcome == "attention"
     assert head(runner, env.path) == before and env.repo.preflight().ok
-    assert "conflict" in env.worker.status().last_error
+    assert "충돌" in env.worker.status().last_error
 
 
 def test_network_failure_is_reported_generically_and_recovers(env, origin, tmp_path, runner):
@@ -283,7 +283,7 @@ def test_fetch_auth_failure_is_reported_as_authentication(env, monkeypatch):
 
     monkeypatch.setattr(env.repo, "fetch", fail)
     assert env.worker.sync_once().outcome == "error"
-    assert "authentication" in env.worker.status().last_error
+    assert "인증" in env.worker.status().last_error
 
 
 def test_fetch_network_failure_is_reported_as_unreachable(env, monkeypatch):
@@ -292,7 +292,7 @@ def test_fetch_network_failure_is_reported_as_unreachable(env, monkeypatch):
 
     monkeypatch.setattr(env.repo, "fetch", fail)
     assert env.worker.sync_once().outcome == "error"
-    assert "reach" in env.worker.status().last_error
+    assert "연결" in env.worker.status().last_error
 
 
 # --- operators must be able to see why a vault is stale (logs, on transitions only) -------------

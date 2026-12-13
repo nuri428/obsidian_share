@@ -43,16 +43,16 @@ class ResolvedSource:
 
 def _resolve_local(config: VaultConfig, allowed_roots: Sequence[Path]) -> Path:
     if config.local_path is None:
-        raise SourceError("a local vault needs a path")
+        raise SourceError("로컬 볼트에는 경로가 필요합니다")
     given = Path(os.path.abspath(config.local_path))
     real = Path(os.path.realpath(config.local_path))
     if given != real:
-        raise SourceError("the vault path must not contain symbolic links")
+        raise SourceError("볼트 경로에 심볼릭 링크가 있으면 안 됩니다")
     roots = [Path(os.path.realpath(root)) for root in allowed_roots]
     if not any(root in real.parents for root in roots):
-        raise SourceError("the vault path is outside the allowed directories")
+        raise SourceError("볼트 경로가 허용된 디렉터리 밖에 있습니다")
     if not real.is_dir():
-        raise SourceError("the vault directory does not exist")
+        raise SourceError("볼트 디렉터리가 없습니다")
     return real
 
 
@@ -70,7 +70,7 @@ def _clone(
     cleaned up, so a finished clone can never be deleted by a concurrent failure.
     """
     if dest.is_symlink():
-        raise SourceError("the clone directory must not be a symbolic link")
+        raise SourceError("복제 대상 디렉터리가 심볼릭 링크입니다")
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=dest.parent, prefix=f".clone-{config.slug}-"))
     try:
@@ -87,7 +87,7 @@ def _clone(
             log.info("vault %s: another loader created %s first; using it", config.slug, dest.name)
     except GitError as exc:
         log.warning("clone of vault %s failed: %s", config.slug, exc.detail or exc.public_message)
-        raise SourceError(f"could not clone the repository: {exc.public_message}") from None
+        raise SourceError(f"저장소를 복제하지 못했습니다 ({exc.public_message})") from None
     finally:
         shutil.rmtree(staging, ignore_errors=True)  # a no-op once it was renamed away
 
@@ -107,11 +107,11 @@ def resolve_source(
         return ResolvedSource(root, report)
 
     if not config.git_url:
-        raise SourceError("a cloned vault needs a repository URL")
+        raise SourceError("복제할 저장소 주소가 필요합니다")
     try:
         url = url_validator(config.git_url)
     except ValueError as exc:
-        raise SourceError(f"the repository URL is not acceptable: {exc}") from None
+        raise SourceError(f"저장소 주소를 사용할 수 없습니다: {exc}") from None
     dest = data_dir / "vaults" / config.slug  # the slug is validated: no traversal possible
     if not (dest.is_dir() and any(dest.iterdir())):
         _clone(config, url, dest, runner, auth)

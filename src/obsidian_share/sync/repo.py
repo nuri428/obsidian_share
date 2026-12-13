@@ -116,7 +116,7 @@ class MassDeleteError(Exception):
 
     def __init__(self, deleted: int, total: int) -> None:
         self.deleted, self.total = deleted, total
-        super().__init__(f"refusing to delete {deleted} of {total} tracked files in one commit")
+        super().__init__(f"한 번의 커밋으로 추적 중인 파일 {total}개 중 {deleted}개를 삭제하는 것은 거부했습니다")
 
 
 class RepoStateError(Exception):
@@ -275,40 +275,40 @@ class GitRepo:
     def preflight(self) -> RepoState:
         git_dir = self.path / ".git"
         if git_dir.is_symlink() or git_dir.is_file():
-            return RepoState(None, None, None, (Problem("gitdir_file", ".git is a pointer file or symlink"),))
+            return RepoState(None, None, None, (Problem("gitdir_file", ".git이 포인터 파일이거나 심볼릭 링크입니다"),))
         if not git_dir.is_dir():
-            return RepoState(None, None, None, (Problem("no_git_dir", "not a git repository"),))
+            return RepoState(None, None, None, (Problem("no_git_dir", "git 저장소가 아닙니다"),))
 
         problems: list[Problem] = []
         if (git_dir / "index.lock").exists():
-            problems.append(Problem("locked", "index.lock is present (another git process?)"))
+            problems.append(Problem("locked", "index.lock이 있습니다 (다른 git 프로세스가 실행 중일 수 있습니다)"))
         if any((git_dir / marker).exists() for marker in _IN_PROGRESS):
-            problems.append(Problem("in_progress", "a rebase, merge or similar operation is in progress"))
+            problems.append(Problem("in_progress", "rebase/merge 같은 작업이 진행 중입니다"))
 
         report = self.config_report()
         problems += [Problem("hostile_config", reason) for reason in report.blocking]
         remote_url = report.remote_url
         if remote_url is None:
-            problems.append(Problem("no_remote", f"remote '{self.remote}' is not configured"))
+            problems.append(Problem("no_remote", f"원격 '{self.remote}'이(가) 설정되어 있지 않습니다"))
         elif self._url_validator is not None:
             try:
                 self._url_validator(remote_url)
             except ValueError as exc:
-                problems.append(Problem("bad_remote", f"the remote URL is not acceptable: {exc}"))
+                problems.append(Problem("bad_remote", f"원격 URL을 사용할 수 없습니다: {exc}"))
 
         symbolic = self._git("symbolic-ref", "-q", "HEAD", check=False)
         branch: str | None = None
         if symbolic.returncode == 0:
             branch = symbolic.stdout.strip().removeprefix("refs/heads/")
             if branch != self.branch:
-                problems.append(Problem("wrong_branch", f"on branch '{branch}', expected '{self.branch}'"))
+                problems.append(Problem("wrong_branch", f"현재 브랜치가 '{branch}'입니다 ('{self.branch}' 필요)"))
         else:
-            problems.append(Problem("detached", "HEAD is detached"))
+            problems.append(Problem("detached", "HEAD가 분리(detached)된 상태입니다"))
 
         resolved = self._git("rev-parse", "-q", "--verify", "HEAD", check=False)
         head = resolved.stdout.strip() if resolved.returncode == 0 else None
         if head is None and branch is not None:
-            problems.append(Problem("unborn", "the branch has no commits yet"))
+            problems.append(Problem("unborn", "브랜치에 아직 커밋이 없습니다"))
         return RepoState(branch, head, remote_url, tuple(problems))
 
     def ensure_writable(self, *, ignore: Sequence[str] = ("locked", "no_remote")) -> RepoState:
