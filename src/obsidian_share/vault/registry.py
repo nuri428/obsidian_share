@@ -88,7 +88,7 @@ class VaultRegistry:
             return None
         credential = resolve_credential(
             config.slug, host=host, env=self._env, secrets_dir=self._secrets_dir,
-            db_value=config.credential_db_value,
+            db_value=config.credential_db_value, db_host=config.credential_host,
         )
         return RemoteAuth(credential, host) if credential else None
 

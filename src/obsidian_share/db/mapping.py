@@ -6,7 +6,9 @@ from pathlib import Path
 
 from obsidian_share.core.crypto import SecretBox, SecretBoxError
 from obsidian_share.db.models import Vault
+from obsidian_share.sync.gitcmd import host_of
 from obsidian_share.sync.settings import SyncSettings
+from obsidian_share.sync.stored_credential import unseal
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.profiles import profile_for
 from obsidian_share.vault.visibility import PublishRules
@@ -40,14 +42,24 @@ def sync_of(row: Vault) -> SyncSettings:
     )
 
 
+def _host_or_none(url: str) -> str | None:
+    try:
+        return host_of(url)
+    except ValueError:
+        return None
+
+
 def row_to_config(row: Vault, box: SecretBox) -> tuple[VaultConfig, tuple[str, ...]]:
     """Build the runtime config. A credential that cannot be decrypted is dropped (the vault still
     loads, and works for public remotes) and reported as a warning instead of crashing startup."""
     credential: str | None = None
+    credential_host: str | None = None
     warnings: tuple[str, ...] = ()
     if row.credential_enc:
         try:
-            credential = box.decrypt(row.credential_enc)
+            credential_host, credential = unseal(box.decrypt(row.credential_enc))
+            if credential_host is None and row.git_url:  # stored before the host was recorded: it was for this address
+                credential_host = _host_or_none(row.git_url)
         except SecretBoxError:
             warnings = (CREDENTIAL_UNREADABLE,)
     config = VaultConfig(
@@ -63,6 +75,7 @@ def row_to_config(row: Vault, box: SecretBox) -> tuple[VaultConfig, tuple[str, .
         rules=rules_of(row),
         sync=sync_of(row),
         credential_db_value=credential,
+        credential_host=credential_host,
         kind=row.kind,
         wiki_dir=row.wiki_dir,
     )

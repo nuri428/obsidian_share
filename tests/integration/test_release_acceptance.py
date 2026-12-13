@@ -2,11 +2,13 @@
 
 import asyncio
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from obsidian_share.admin.vault_admin import VaultAdmin
 from obsidian_share.app_factory import create_production_app
 from obsidian_share.db.models import Vault
+from obsidian_share.sync.stored_credential import seal, unseal
 from tests.integration.gitfixtures import make_origin, make_runner
 from tests.integration.test_admin_vaults import PUBLIC, Console
 
@@ -208,7 +210,7 @@ def test_the_old_token_leaves_the_database_when_the_host_changes_so_a_restart_ca
     def stored() -> str | None:
         with con.state.sessions() as session:
             enc = session.scalar(select(Vault.credential_enc).where(Vault.slug == "main"))
-        return con.state.box.decrypt(enc) if enc else None
+        return unseal(con.state.box.decrypt(enc))[1] if enc else None
 
     async def change(url: str, credential: str | None = None) -> None:
         await admin.update_source("main", name="Main", branch="main", git_url=url, local_path=local, credential=credential, clear_credential=False, actor="t", ip="127.0.0.1")
@@ -291,3 +293,87 @@ def test_a_listed_host_is_tested_with_the_environment_token_so_a_private_reposit
     asyncio.run(admin.update_source("main", name="Main", branch="main", git_url="https://private.example/x.git", local_path=local, credential=None, clear_credential=False, actor="t", ip="127.0.0.1"))
     assert tried == ["an-environment-token"], "the private repository was tested with the token provisioned for it"
     assert con.rows()[0].git_url == "https://private.example/x.git"
+
+
+def test_a_stored_token_is_bound_to_the_host_it_was_typed_for_and_released_only_there(tmp_path):
+    con = Console(tmp_path)
+    con.create("main")
+    sealed = seal("Github.com", "typed-token")
+    assert unseal(sealed) == ("github.com", "typed-token") and unseal("a-plain-legacy-token") == (None, "a-plain-legacy-token")
+    config = con.registry.get("main").config
+    bound = replace(config, credential_db_value="typed-token", credential_host="github.com")
+
+    def token_for(url: str, cfg=bound) -> str | None:
+        auth = con.registry.auth_for(cfg, url)
+        return auth.credential.token if auth else None
+
+    assert token_for("https://github.com/x/y.git") == "typed-token"
+    assert token_for("https://evil.example/y.git") is None, "whatever put the vault on another host, the token stays behind"
+    unbound = replace(config, credential_db_value="typed-token", credential_host=None)
+    assert token_for("https://anywhere.example/y.git", unbound) == "typed-token", "premise: no recorded host means unbound (the source check handles it)"
+
+
+def test_the_token_is_stored_with_its_host_and_dropped_when_the_folder_of_a_local_vault_changes(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    con = Console(tmp_path)
+    other = con.make_vault_dir("other")
+    con.create("main", path=con.make_vault_dir("main"), credential="typed-token")
+    admin = VaultAdmin(con.state)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None: (True, "ok"))
+
+    def stored() -> tuple[str | None, str] | None:
+        with con.state.sessions() as session:
+            enc = session.scalar(select(Vault.credential_enc).where(Vault.slug == "main"))
+        return unseal(con.state.box.decrypt(enc)) if enc else None
+
+    assert stored() == (None, "typed-token"), "typed without an address: no host to record"
+    here = Path(con.rows()[0].local_path)
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=here, credential=None, clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert stored() == (None, "typed-token"), "the same folder, spelled the same: kept"
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=other, credential=None, clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert stored() is None, "another folder may carry another remote: the token does not go along"
+
+
+def _stored_of(con: Console, slug: str = "main") -> tuple[str | None, str] | None:
+    from sqlalchemy import select
+
+    with con.state.sessions() as session:
+        enc = session.scalar(select(Vault.credential_enc).where(Vault.slug == slug))
+    return unseal(con.state.box.decrypt(enc)) if enc else None
+
+
+def test_the_host_is_recorded_with_the_token_when_a_vault_is_created_with_an_address(tmp_path):
+    con = Console(tmp_path)
+    res = con.create("main", git_url="https://GitHub.com/x/y.git", credential="typed-token")
+    assert res.status_code == 303, res.text[:200]
+    assert _stored_of(con) == ("github.com", "typed-token")
+    assert con.registry.get("main").config.credential_host == "github.com"
+
+
+def test_the_host_is_recorded_when_a_token_is_typed_with_a_new_address(tmp_path, monkeypatch):
+    con = Console(tmp_path)
+    con.create("main")
+    admin = VaultAdmin(con.state)
+    local = Path(con.rows()[0].local_path)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None: (True, "ok"))
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url="https://New.example/y.git", local_path=local, credential="typed-token", clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert _stored_of(con) == ("new.example", "typed-token")
+    assert con.registry.get("main").config.credential_host == "new.example"
+
+
+def test_a_token_stored_before_hosts_were_recorded_is_bound_to_the_address_the_vault_has(tmp_path):
+    from sqlalchemy import select
+
+    con = Console(tmp_path)
+    con.create("main")
+    with con.state.sessions() as session:
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.git_url = "https://old.example/x.git"
+        row.credential_enc = con.state.box.encrypt("a-legacy-plain-token")  # no host marker, as an earlier version stored it
+        session.commit()
+    row = con.rows()[0]
+    config, _warnings = VaultAdmin(con.state).config_of(row)
+    assert config.credential_db_value == "a-legacy-plain-token" and config.credential_host == "old.example"
+    assert con.registry.auth_for(config, "https://evil.example/y.git") is None
+    assert con.registry.auth_for(config, "https://old.example/x.git").credential.token == "a-legacy-plain-token"

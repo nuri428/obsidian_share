@@ -61,6 +61,7 @@ def resolve_credential(
     env: Mapping[str, str] | None = None,
     secrets_dir: Path = DEFAULT_SECRETS_DIR,
     db_value: str | None = None,
+    db_host: str | None = None,
 ) -> Credential | None:
     """Return the highest-priority credential for ``slug``. The slug is validated FIRST so it
     can never steer the lookup to another file or environment variable."""
@@ -80,6 +81,8 @@ def resolve_credential(
     global_token = environ.get("GIT_PAT", "").strip()
     if global_token and released:
         return Credential("env", global_token)
-    if db_value and db_value.strip():
+    # a token typed for one host is not handed to another (db_host None: it was typed without an address, which
+    # update_source only keeps while the vault's source stays as it is)
+    if db_value and db_value.strip() and (db_host is None or db_host.lower() == (host or "").lower()):
         return Credential("db", db_value.strip())
     return None

@@ -28,6 +28,7 @@ class VaultConfig:
     rules: PublishRules = field(default_factory=PublishRules)
     sync: SyncSettings = field(default_factory=SyncSettings)
     credential_db_value: str | None = field(default=None, repr=False)
+    credential_host: str | None = None  # the host that token was typed for (None: not known)
     kind: str = "obsidian"  # see vault/profiles.py
     wiki_dir: str = DEFAULT_WIKI_DIR  # the folder an llm_wiki publishes
 

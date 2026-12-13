@@ -11,6 +11,7 @@ from obsidian_share.app_factory import create_production_app
 from obsidian_share.core.config import AppSettings
 from obsidian_share.core.security import hash_password
 from obsidian_share.db.models import ApiToken, AuditLog, SiteSettingsRow, User, Vault
+from obsidian_share.sync.stored_credential import unseal
 from tests.integration.gitfixtures import commit_push, make_origin, make_runner
 
 PW = "correct horse battery staple"
@@ -236,7 +237,7 @@ def test_the_credential_is_stored_encrypted_and_never_shown_again(con):
     assert res.status_code == 303
     [row] = con.rows()
     assert row.credential_enc and token not in row.credential_enc
-    assert con.state.box.decrypt(row.credential_enc) == token
+    assert unseal(con.state.box.decrypt(row.credential_enc)) == (None, token)
     page = con.admin.get("/admin/vaults/main").text
     assert token not in page and "ghp_" not in page
     assert token not in " ".join(f"{a.target} {a.detail} {a.actor}" for a in con.audit())
@@ -247,9 +248,9 @@ def test_credential_update_keeps_replaces_or_clears(con):
     con.create("main", credential="first-token-value")
     base = {"name": "Main", "branch": "main", "git_url": "", "local_path": str(con.vaults_root / "main")}
     assert con.post(con.admin, "/admin/vaults/main/source", {**base, "credential": ""}).status_code == 303
-    assert con.state.box.decrypt(con.rows()[0].credential_enc) == "first-token-value", "empty input keeps it"
+    assert unseal(con.state.box.decrypt(con.rows()[0].credential_enc))[1] == "first-token-value", "empty input keeps it"
     assert con.post(con.admin, "/admin/vaults/main/source", {**base, "credential": "second-token-value"}).status_code == 303
-    assert con.state.box.decrypt(con.rows()[0].credential_enc) == "second-token-value"
+    assert unseal(con.state.box.decrypt(con.rows()[0].credential_enc))[1] == "second-token-value"
     assert con.post(con.admin, "/admin/vaults/main/source", {**base, "clear_credential": "on"}).status_code == 303
     assert con.rows()[0].credential_enc is None and con.registry.get("main").config.credential_db_value is None
 

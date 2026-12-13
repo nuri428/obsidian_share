@@ -25,6 +25,7 @@ from obsidian_share.db.session import rows_affected
 from obsidian_share.mcp.notes import atomic_write
 from obsidian_share.sync.gitcmd import host_of
 from obsidian_share.sync.settings import SyncSettings
+from obsidian_share.sync.stored_credential import seal
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.paths import resolve_in_vault
 from obsidian_share.vault.profiles import profile_for
@@ -38,6 +39,14 @@ log = logging.getLogger(__name__)
 class _ScaffoldConflictError(Exception):
     """A scaffold target appeared between the check and the write: the existing file must be left alone."""
 _DUPLICATE = "같은 슬러그의 볼트가 이미 있거나, 다른 볼트의 디렉터리와 겹칩니다"
+
+
+def _folder(path: Any) -> str:
+    """The folder as the filesystem sees it (symlinks and ``..`` resolved), so the same folder spelled two ways is one."""
+    try:
+        return str(Path(path).resolve()) if path else ""
+    except OSError:
+        return str(path)
 
 
 def _host_of(url: str | None) -> str | None:
@@ -78,6 +87,7 @@ class VaultAdmin:
         config = VaultConfig(
             slug=data.slug, name=data.name, source_type=data.source_type, local_path=data.local_path,
             git_url=data.git_url, branch=data.branch, credential_db_value=data.credential,
+            credential_host=_host_of(data.git_url) if data.credential else None,
             rules=profile.default_rules(wiki_dir=data.wiki_dir, private_tags=data.private_tags),
             kind=data.kind, wiki_dir=data.wiki_dir,
         )
@@ -173,7 +183,7 @@ class VaultAdmin:
             slug=config.slug, name=config.name, source_type=config.source_type,
             local_path=str(config.local_path) if config.local_path else None, git_url=config.git_url,
             branch=config.branch, remote=config.remote, kind=config.kind, wiki_dir=config.wiki_dir,
-            credential_enc=self._state.box.encrypt(data.credential) if data.credential else None,
+            credential_enc=self._state.box.encrypt(seal(_host_of(config.git_url), data.credential)) if data.credential else None,
         )
         write_rules(row, config.rules)
         with self._state.sessions() as session:
@@ -223,14 +233,19 @@ class VaultAdmin:
         host_changed = _host_of(old.git_url) != _host_of(git_url)
         # A stored token was given for ONE host. Pointing the vault at another host must not carry it along (a typo or a
         # hostile address would receive it at the very first connection test): the administrator enters one for the new host.
-        inherited = None if host_changed else old.credential_db_value
+        # A token typed without an address (a local vault) has no host to compare: it stays only while the folder
+        # stays, since a different folder may carry a different remote.
+        folder_changed = old.source_type == "local" and local_path is not None and _folder(local_path) != _folder(old.local_path)
+        stale = host_changed or folder_changed
+        inherited = None if stale else old.credential_db_value
         new_credential = None if clear_credential else (credential or inherited)
         # ... and it must leave the DATABASE too: left there, the next restart would load it and send it to the new host
-        clear_credential = clear_credential or (host_changed and not credential)
+        clear_credential = clear_credential or (stale and not credential)
         new = replace(
             old, name=name, branch=branch, git_url=git_url,
             local_path=local_path if old.source_type == "local" else old.local_path,
             credential_db_value=new_credential,
+            credential_host=_host_of(git_url) if credential else (None if new_credential is None else old.credential_host),
         )
         source_changed = (new.local_path, new.git_url, new.branch, new.credential_db_value) != (
             old.local_path, old.git_url, old.branch, old.credential_db_value
@@ -272,7 +287,7 @@ class VaultAdmin:
             if clear:
                 row.credential_enc = None
             elif credential:
-                row.credential_enc = self._state.box.encrypt(credential)
+                row.credential_enc = self._state.box.encrypt(seal(_host_of(config.git_url), credential))
             session.commit()
 
     # ---- enable / default / delete / sync ------------------------------------------------------------------------
