@@ -26,7 +26,7 @@ _WIKILINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\
 # The renderer's block-level note embed (`![[note]]` alone on a line): same grammar, same image exception.
 # It must exist here too: it ends the paragraph before it, which decides what follows is a reference
 # definition (hidden) or plain paragraph text (visible). Kept in step with render.markdown by a test.
-_BLOCK_EMBED = re.compile(r"^!\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|[^\[\]]*)?\]\]\s*$")
+_BLOCK_EMBED = re.compile(r"^!\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]\s*$")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
 
 
@@ -44,6 +44,12 @@ class MarkdownRead:
     # wikilinks are not in it (a page renders them away), so public search must not match or quote them.
     text: str
     h1: str  # visible text of the first level-1 heading ("" when there is none)
+    # Where hashtags are looked for: the text the page shows OUTSIDE code (a ``#word`` in code, in a link
+    # destination or title, in a wikilink target, in an unreferenced footnote is not a tag of the page)...
+    tag_text: str
+    # ...and the parts the page does NOT show (destinations, titles, wikilink targets), whose hashtags can
+    # only ever hide a page, never publish one.
+    hidden_text: str
 
 
 def plain_text(children: Any) -> str:
@@ -52,7 +58,7 @@ def plain_text(children: Any) -> str:
     out: list[str] = []
     for child in children or []:
         kind = child.type
-        if kind in ("text", "code_inline", "math_inline", "wikilink"):
+        if kind in ("text", "text_special", "code_inline", "math_inline", "wikilink"):
             out.append(child.content)
         elif kind == "html_inline":
             label = (child.meta or {}).get("label")
@@ -74,6 +80,7 @@ def _wikilink_rule(state: Any, silent: bool) -> bool:
     if not silent:
         token = state.push("wikilink", "", 0)
         token.content = (match.group(4) or "").strip() or match.group(2).strip()  # the label the page shows
+        token.meta = {"raw": f"{match.group(2)}#{match.group(3) or ''}"}  # target and heading: never shown
     state.pos = match.end()
     return True
 
@@ -112,13 +119,15 @@ def read_markdown(body: str) -> MarkdownRead:
     decides how to degrade."""
     found: list[RawLink] = []
     visible: list[str] = []
+    tag_lines: list[str] = []
+    hidden: list[str] = []
     h1: str | None = None
     in_h1 = False
     for block in _parser().parse(body):
         if block.type == "heading_open":
             in_h1 = h1 is None and block.tag == "h1"
             continue
-        if block.type in ("fence", "code_block", "math_block"):
+        if block.type in ("fence", "code_block", "math_block", "math_block_label"):
             visible.append(block.content)
             continue
         if block.type != "inline" or not block.children:
@@ -126,6 +135,7 @@ def read_markdown(body: str) -> MarkdownRead:
             continue
         open_links: list[tuple[str, list[str]]] = []  # (href, text pieces) of the links being read
         line: list[str] = []
+        tag_line: list[str] = []
 
         def add(piece: str, _open: list[tuple[str, list[str]]] = open_links, _line: list[str] = line) -> None:
             _line.append(piece)
@@ -136,6 +146,7 @@ def read_markdown(body: str) -> MarkdownRead:
             kind = child.type
             if kind == "link_open":
                 open_links.append((_attr(child, "href") or "", []))
+                hidden.append(f"{_attr(child, 'href') or ''} {_attr(child, 'title') or ''}")
             elif kind == "link_close":
                 if open_links:
                     href, pieces = open_links.pop()
@@ -144,19 +155,35 @@ def read_markdown(body: str) -> MarkdownRead:
             elif kind == "image":
                 alt = plain_text(child.children)  # what the page shows, never the markup of the alt
                 src = _attr(child, "src")
+                hidden.append(f"{src or ''} {_attr(child, 'title') or ''}")
                 if src:
                     found.append(RawLink(src, alt.strip(), image=True))
                 add(alt)
-            elif kind in ("text", "code_inline", "wikilink", "math_inline"):
+            elif kind in ("text", "text_special", "code_inline", "wikilink", "math_inline"):
                 add(child.content)
+                if kind != "code_inline" and kind != "math_inline":
+                    tag_line.append(child.content)
+                if kind == "wikilink":
+                    hidden.append(str((child.meta or {}).get("raw", "")))
             elif kind in ("softbreak", "hardbreak"):
                 add(" ")
+                tag_line.append("\n")
+        tag_lines.append("".join(tag_line))
         text = "".join(line)
         visible.append(text)
         if in_h1:
             h1, in_h1 = text.strip(), False
-    return MarkdownRead(found, "\n".join(visible), h1 or "")
+    return MarkdownRead(found, "\n".join(visible), h1 or "", "\n".join(tag_lines), "\n".join(hidden))
 
 
 def extract_markdown_links(body: str) -> list[RawLink]:
     return read_markdown(body).links
+
+
+def code_block_lines(text: str) -> list[tuple[int, int]] | None:
+    """Line ranges ``[start, end)`` of fenced and indented code BLOCKS as the renderer sees them, or None when
+    the text cannot be parsed (the caller then keeps its own reading)."""
+    try:
+        return [(block.map[0], block.map[1]) for block in _parser().parse(text) if block.type in ("fence", "code_block") and block.map]
+    except Exception:  # noqa: BLE001
+        return None

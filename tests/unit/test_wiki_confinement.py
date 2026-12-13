@@ -1,5 +1,7 @@
 """An LLM wiki publishes ONLY its folder: not through frontmatter, not through images, not through search."""
 
+import re
+
 import pytest
 
 from obsidian_share.render.context import context_for
@@ -351,3 +353,154 @@ def test_tags_are_stored_in_one_unicode_form():
     nfd = unicodedata.normalize("NFD", "비공개")
     assert parse_note(f"# P\n#{nfd}\n").tags == frozenset({"비공개"})
     assert parse_note(f"---\ntags: [{nfd}]\n---\n# P\n").tags == frozenset({"비공개"})
+
+
+# --- tags are what the page SHOWS outside code (third round) ------------------------------------------------------------------------
+SHAPES_THAT_CONFUSE_A_REGEX_ABOUT_CODE = [
+    "```pip install x``` installs it.\n",                       # a line starting with ``` that is an inline span
+    "Some text\n    ```\n",                                       # an indented ``` line
+    "- step\n  ```\n  code\n- next\n",                            # a fence the list item ends
+    "\\`#private\\` and more\n",                                  # escaped backticks
+    "it's 5` wide\n`#private` here\n",                           # backtick parity across lines
+    "`` ` `` and ```not a fence``` end\n",
+]
+
+
+def _shown_as_paragraph_text(body: str, snap_dir) -> bool:
+    rules = LLM_WIKI.default_rules()
+    (snap_dir / "wiki").mkdir(exist_ok=True)
+    (snap_dir / "wiki" / "probe.md").write_text(body, encoding="utf-8")
+    snap = VaultIndex.build(snap_dir, rules).snapshot()
+    html = render_markdown(snap.get("wiki/probe.md").parsed.body, context_for(snap, public_only=True), current_path="wiki/probe.md").html
+    return "SECRETBODY #private" in re.sub(r"<(?!/?p>)[^>]*>", "", "".join(re.findall(r"<p>.*?</p>", html, re.DOTALL))), snap.get("wiki/probe.md").visibility.public
+
+
+@pytest.mark.parametrize("shape", SHAPES_THAT_CONFUSE_A_REGEX_ABOUT_CODE)
+def test_a_private_tag_the_page_prints_as_text_hides_the_page_whatever_precedes_it(tmp_path, shape):
+    shown, public = _shown_as_paragraph_text(f"# T\n{shape}\nSECRETBODY #private\n", tmp_path)
+    assert shown, "premise: the renderer prints the tag as ordinary text"
+    assert not public, shape
+
+
+def test_a_fuzzed_tag_after_code_like_fragments_is_never_published_when_the_page_shows_it(tmp_path):
+    import random
+
+    rng = random.Random(1202)
+    pieces = [*SHAPES_THAT_CONFUSE_A_REGEX_ABOUT_CODE, "\n", "    indented\n", "> quote\n", "- item\n", "1. one\n", "~~~\ncode\n~~~\n", "`a`\n", "text\n", "$x$\n", "$$\n#private\n$$\n"]
+    checked = 0
+    for case in range(250):
+        body = "# T\n" + "".join(rng.choice(pieces) for _ in range(rng.randint(0, 4))) + "\n\nSECRETBODY #private\n"
+        shown, public = _shown_as_paragraph_text(body, tmp_path)
+        if shown:
+            checked += 1
+            assert not public, (case, body)
+    assert checked > 50, "the generator must actually produce cases where the page shows the tag"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# Diary\nPRIVATEDIARY\n\nHow to publish a note:\n\n    add #public to it\n",
+        "# D\n- ```#public\n  x\n  ```\n",
+        "# D\n$$\n(#public)\n$$\n",
+        "# D\nuse `a\n#public` to publish\n",
+        "# D\n```\nuse #public\n```\n",
+    ],
+)
+def test_a_public_tag_inside_code_or_math_never_publishes_a_note(body):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    rules = PublishRules(default_policy="opt_in", public_tags=("public",), private_tags=("private",))
+    assert not evaluate("diary.md", parse_note(body), rules).public, body
+
+
+@pytest.mark.parametrize(
+    "front",
+    ["tags: {private: true}", "tags:\n  - name: private", "tags: private; x", "tags: private;x", "tags: x;private", "tags: private.", "tags: [ {a: private} ]"],
+)
+def test_more_frontmatter_shapes_of_a_private_tag(front):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import evaluate
+
+    assert not evaluate("wiki/p.md", parse_note(f"---\n{front}\n---\n# P\n"), LLM_WIKI.default_rules()).public, front
+
+
+def test_decomposed_hashtags_are_the_same_tags_in_the_body():
+    import unicodedata
+
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import evaluate
+
+    for word in ("café", "プライベート", "비공개"):
+        nfd = unicodedata.normalize("NFD", word)
+        rules = LLM_WIKI.default_rules(private_tags=(word,))
+        assert not evaluate("wiki/p.md", parse_note(f"# P\nSECRET #{nfd}\n"), rules).public, word
+
+
+def test_a_comment_after_something_that_looks_like_a_fence_is_still_stripped_from_the_page_and_its_search_text():
+    from obsidian_share.vault.parser import parse_note
+
+    for body in (
+        "# C1\nType ``` ``` ``` to open a fence.\n\n%% MARGINSECRET do not publish %%\n\n```py\nprint(1)\n```\n",
+        "# C2\n- item\n  ```\n  x\n- next\n\n<!-- MARGINSECRET -->\n\n```py\ny\n```\n",
+        "# C3\nsome `inline %% not a comment %%` code and %% MARGINSECRET %% and more\n",
+    ):
+        note = parse_note(body)
+        assert "MARGINSECRET" not in note.body and "MARGINSECRET" not in note.public_text, body
+    kept = parse_note("# C\n```\n%% a comment-looking line in a code block %%\n```\n")
+    assert "comment-looking" in kept.body and "comment-looking" in kept.public_text, "inside a real code block it is just text"
+
+
+def test_the_title_of_a_note_too_big_for_the_parser_never_shows_a_destination():
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS, parse_note
+
+    filler = "word " * (MAX_TOKEN_PARSE_CHARS // 5 + 10)
+    for heading, shown in (
+        ("[a [b] c](../raw/secret-plan.md)", "a b c"),
+        ("[x\\]y](../raw/secret-plan.md)", "xy"),
+        ("[[secret-plan|the plan]] and [m](../raw/z.md)", "the plan and m"),
+    ):
+        title = parse_note(f"# {heading}\n{filler}").title("fallback")
+        assert "raw" not in title and "secret" not in title, (heading, title)
+        assert title == shown, (heading, title)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# P\n[m]: ../raw/a.md \"#acquisition notes\"\n\n[m]\n",
+        "# P\n[memo](../raw/a.md\n\"#merger\")\n",
+        "# P\n[x](../raw/a(1).md \"#t\")\n",
+        "# P\n[[secret-plan\n#layoffs|the memo]]\n",
+        "# P\ntext[^n]\n\n[^n]: referenced #shown\n\n[^unused]: never referenced #ghosttag\n",
+    ],
+)
+def test_a_hashtag_the_page_never_shows_is_not_a_tag_of_the_page(text):
+    from obsidian_share.vault.parser import parse_note
+
+    shown = parse_note(text).tags
+    assert not ({"acquisition", "merger", "t", "layoffs", "ghosttag"} & shown), (text, shown)
+    assert "shown" in parse_note(text).tags or "shown" not in text
+
+
+def test_a_block_embed_of_a_private_note_shows_only_what_the_author_wrote_for_it(tmp_path):
+    snap = _wiki(tmp_path, "# Page\n")
+    ctx = context_for(snap, public_only=True)
+    aliased = render_markdown("![[secret-plan|see this]]", ctx, current_path="wiki/page.md").html
+    assert "see this" in aliased and "secret-plan" not in aliased
+    assert "plain-name" in render_markdown("![[plain-name]]", ctx, current_path="wiki/page.md").html
+
+
+def test_the_alt_of_an_unserved_image_keeps_its_escaped_characters_and_matches_the_search_text(tmp_path):
+    body = "# Page\n![snake\\_case \\*star\\* &amp; more](missing.png)\n\n## ![a\\*b &amp; c](missing.png)\n"
+    snap = _wiki(tmp_path, body)
+    result = _toc(snap, body)
+    assert "snake_case *star* &amp; more" in result.html or "snake_case *star* & more" in result.html
+    assert [item.text for item in result.toc] == ["Page", "a*b & c"]
+    assert [h["path"] for h in snap.search("snake_case", public_only=True)] == ["wiki/page.md"]
+
+
+def test_a_labelled_display_math_block_is_searchable_text(tmp_path):
+    snap = _wiki(tmp_path, "# Page\n$$\nlabelledmathword\n$$ (eq1)\n")
+    assert [h["path"] for h in snap.search("labelledmathword", public_only=True)] == ["wiki/page.md"]

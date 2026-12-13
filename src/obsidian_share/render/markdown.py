@@ -103,7 +103,7 @@ class _Budget:
 
 # ---- wikilinks / embeds ----------------------------------------------------------------
 _INLINE_LINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]")
-_BLOCK_EMBED = re.compile(r"^!\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|[^\[\]]*)?\]\]\s*$")
+_BLOCK_EMBED = re.compile(r"^!\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]\s*$")
 
 
 def _visible(ctx: RenderContext, path: str | None) -> bool:
@@ -147,10 +147,11 @@ def _wikilink_rule(state: Any, silent: bool) -> bool:
     return True
 
 
-def _embed_html(target: str, env: dict[str, Any]) -> str:
+def _embed_html(target: str, env: dict[str, Any], label: str = "") -> str:
     ctx: RenderContext = env["ctx"]
     path = ctx.resolve_note(target)
-    placeholder = f'<p class="embed-missing">{html.escape(target)}</p>'
+    # the text the author wrote for it: the alias when there is one (as for the inline form)
+    placeholder = f'<p class="embed-missing">{html.escape(label or target)}</p>'
     budget: _Budget = env["budget"]
     if (
         path is None
@@ -185,7 +186,7 @@ def _note_embed_rule(state: Any, start: int, end: int, silent: bool) -> bool:
         return False
     if not silent:
         token = state.push("html_block", "", 0)
-        token.content = _embed_html(match.group(1).strip(), state.env)
+        token.content = _embed_html(match.group(1).strip(), state.env, (match.group(3) or "").strip())
         token.map = [start, start + 1]
     state.line = start + 1
     return True

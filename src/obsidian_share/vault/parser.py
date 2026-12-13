@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 from obsidian_share.vault.links import MD_LINK, parse_target
-from obsidian_share.vault.mdextract import RawLink, read_markdown
+from obsidian_share.vault.mdextract import MarkdownRead, RawLink, code_block_lines, read_markdown
 
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -43,11 +43,16 @@ _MD_LINK_TEXT = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^)\n]{0,1000}\)")
 _WIKI_LABEL = re.compile(r"!?\[\[([^\[\]|#\n]{1,300})(?:#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
 
 
+_ANY_DEST = re.compile(r"\]\([^)\n]{0,1000}\)")
+
+
 def _plain_heading(text: str) -> str:
     """A raw heading line as the page shows it, for notes the Markdown parser did not read: link and wikilink
-    markup reduced to the visible label (a destination or wikilink target never becomes a title)."""
-    text = _MD_LINK_TEXT.sub(lambda m: m.group(1), text)
-    return _WIKI_LABEL.sub(lambda m: (m.group(2) if m.group(2) is not None else m.group(1)).strip(), text).strip()
+    markup reduced to the visible label. A destination or wikilink target never becomes a title, whatever the
+    nesting: every ``](...)`` goes, then every bracket."""
+    text = _WIKI_LABEL.sub(lambda m: (m.group(2) if m.group(2) is not None else m.group(1)).strip(), text)
+    text = _ANY_DEST.sub("]", text)
+    return re.sub(r"\\(?=[\[\]])|[\[\]]", "", text).strip()
 
 
 def heading_title(raw: str) -> str:
@@ -232,6 +237,7 @@ def _load_frontmatter(text: str) -> tuple[dict[Any, Any], str, bool]:
 
 
 _COMMENT_SPLIT = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", re.DOTALL)
+_INLINE_CODE_ONLY = re.compile(r"(`[^`\n]*`)")
 
 
 def _remove_delimited(text: str, opener: str, closer: str) -> tuple[str, str]:
@@ -267,12 +273,35 @@ def _strip_comments(text: str) -> tuple[str, str]:
     or snippets, yet a private marker inside one must keep counting."""
     if "%%" not in text and "<!--" not in text:
         return text, ""
+    blocks = None if _too_big_for_the_parser(text) else code_block_lines(text)
+    if blocks is not None:
+        # fenced and indented code BLOCKS exactly as the renderer finds them (a regex mistakes a line that merely
+        # starts with ``` for a fence and then leaves every later comment on the page); only inline spans by regex
+        lines = text.splitlines(keepends=True)
+        pieces: list[str] = []
+        removed_blocks: list[str] = []
+        cursor = 0
+        for start, end in sorted(blocks):
+            pieces.append(_strip_inline_aware("".join(lines[cursor:start]), removed_blocks))
+            pieces.append("".join(lines[start:end]))
+            cursor = end
+        pieces.append(_strip_inline_aware("".join(lines[cursor:]), removed_blocks))
+        return "".join(pieces), "\n".join(removed_blocks)
     parts = _COMMENT_SPLIT.split(text)
     removed: list[str] = []
     for index in range(0, len(parts), 2):
         parts[index], gone = _strip_plain(parts[index])
         removed.append(gone)
     return "".join(parts), "\n".join(removed)
+
+
+def _strip_inline_aware(prose: str, removed: list[str]) -> str:
+    """Comments removed from ``prose`` (text outside code blocks), leaving inline code spans alone."""
+    parts = _INLINE_CODE_ONLY.split(prose)
+    for index in range(0, len(parts), 2):
+        parts[index], gone = _strip_plain(parts[index])
+        removed.append(gone)
+    return "".join(parts)
 
 
 # The Markdown parser is the reference for what is a link, but its inline rules are quadratic on adversarial
@@ -283,20 +312,27 @@ MAX_TOKEN_PARSE_CHARS = 300_000
 MAX_TOKEN_PARSE_BRACKETS = 20_000
 
 
-def _read_markdown(body: str) -> tuple[list[RawLink], str, str | None]:
-    """(standard links, text an anonymous reader sees). Past the size limits, or if the parser fails, the
-    links come from the bounded regex and the visible text is EMPTY: public search then matches such a
-    note by title, path and tags only. Failing closed beats guessing what the page renders away."""
-    if len(body) <= MAX_TOKEN_PARSE_CHARS and body.count("[") <= MAX_TOKEN_PARSE_BRACKETS:
+def _too_big_for_the_parser(text: str) -> bool:
+    return len(text) > MAX_TOKEN_PARSE_CHARS or text.count("[") > MAX_TOKEN_PARSE_BRACKETS
+
+
+def _read_markdown(body: str) -> MarkdownRead | None:
+    """What the renderer sees in ``body``, or None past the size limits or if the parser fails: the links then
+    come from the bounded regex, the visible text is EMPTY (public search matches such a note by title, path and
+    tags only: failing closed beats guessing what the page renders away) and tags from the regex reading."""
+    if not _too_big_for_the_parser(body):
         try:
-            read = read_markdown(body)
-            return read.links, read.text, read.h1
+            return read_markdown(body)
         except Exception:  # noqa: BLE001 - a parser failure must never stop a note from being indexed
             _log.warning("markdown reading failed; using the regex fallback", exc_info=True)
+    return None
+
+
+def _fallback_links(body: str) -> list[RawLink]:
     return [
         RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")
         for m in MD_LINK.finditer(_strip_code(body))
-    ], "", None
+    ]
 
 
 def _wikilink_target(raw: str, *, has_alias: bool) -> str:
@@ -330,8 +366,8 @@ def _extract_links(scannable: str, raw_links: list[RawLink]) -> tuple[WikiLink, 
 _HEADING_MARK = re.compile(r"^\s{0,3}#{1,6}\s")
 _HIDDEN_DEST = re.compile(r"\]\([^)\n]{0,1000}\)")  # ](dest "title"): never on the page
 _WIKI_SHOWN = re.compile(r"\[\[([^\[\]|\n]{0,300})(?:\|([^\[\]\n]{0,300}))?\]\]")  # [[target#heading|alias]]
-_LOOSE_SPLIT = re.compile(r"[,\s]+")
-_LOOSE_STRIP = "#[]()'\"` "
+_LOOSE_SPLIT = re.compile(r"[,;\s]+")
+_LOOSE_STRIP = "#[](){}'\"`.:;"
 
 
 def _frontmatter_values(fm: dict[Any, Any], *names: str) -> list[Any]:
@@ -348,7 +384,8 @@ def _visible_for_tags(text: str) -> str:
 
 def _extract_tags(body: str, fm: dict[Any, Any]) -> frozenset[str]:
     tags: set[str] = set()
-    for line in body.splitlines():
+    # composed form first: a combining mark (café written NFD, a Japanese dakuten) is not a word character
+    for line in unicodedata.normalize("NFC", body).splitlines():
         for match in _TAG.finditer(_URL.sub("", _HEADING_MARK.sub("", line, count=1))):
             tags |= _expand_nested(match.group(1))
     for value in _frontmatter_values(fm, "tags", "tag"):
@@ -373,6 +410,10 @@ def _loose_tags(fm: dict[Any, Any]) -> frozenset[str]:
         elif isinstance(value, (list, tuple)):
             for item in value[:200]:
                 walk(item, depth + 1)
+        elif isinstance(value, dict):  # ``tags: {private: true}``, ``- name: private``: any word in it may be the tag
+            for key, item in list(value.items())[:200]:
+                walk(key, depth + 1)
+                walk(item, depth + 1)
 
     for value in _frontmatter_values(fm, "tags", "tag"):
         walk(value, 0)
@@ -383,8 +424,15 @@ def parse_note(text: str) -> ParsedNote:
     fm, raw_body, ok = _load_frontmatter(text)
     body, removed_a = _strip_comments(raw_body)
     scannable = _strip_code(body)
-    raw_links, visible_text, h1_text = _read_markdown(body)
-    tags = _extract_tags(_visible_for_tags(scannable), fm)
+    read = _read_markdown(body)
+    raw_links = read.links if read is not None else _fallback_links(body)
+    visible_text = read.text if read is not None else ""
+    h1_text = read.h1 if read is not None else None
+    # Tags come from what the RENDERER shows outside code (so a `#private` the page prints is a tag, and one in
+    # a code sample is not); parts it does not show can only hide a page. Past the parser's limits: the regexes.
+    tag_source = read.tag_text if read is not None else _visible_for_tags(scannable)
+    hidden_source = read.hidden_text if read is not None else scannable
+    tags = _extract_tags(tag_source, fm)
     comment_only: frozenset[str] = frozenset()
     if "%%" in raw_body or "<!--" in raw_body:
         # Comments and code fences interleave ambiguously (an unclosed fence, a stray backtick). Read the
@@ -399,7 +447,7 @@ def parse_note(text: str) -> ParsedNote:
         comment_only = frozenset(everything - tags)
     # tags only in parts of the text the page does not show (link titles, wikilink targets), and every
     # looser reading of the frontmatter tags: private-only signals
-    comment_only = frozenset((comment_only | _extract_tags(scannable, {}) | _loose_tags(fm)) - tags)
+    comment_only = frozenset((comment_only | _extract_tags(hidden_source, {}) | _loose_tags(fm)) - tags)
     return ParsedNote(
         frontmatter=fm,
         body=body,
