@@ -89,3 +89,133 @@ def test_the_public_search_box_tells_the_visitor_when_it_is_throttled_or_broken(
     script = (Path(__file__).parents[2] / "src/obsidian_share/static/js/search.js").read_text(encoding="utf-8")
     assert "r.status === 429" in script and "검색 요청이 너무 많습니다" in script and "검색할 수 없습니다" in script
     assert "}, 350);" in script, "keystrokes are debounced harder than the default per-address search budget"
+
+
+# --- a repository's FIRST commit must never clash with history somewhere else ---------------------------------------------------------
+def _bare_log(bare: Path) -> str:
+    return subprocess.run(["git", "-C", str(bare), "log", "main", "-1", "--format=%s"], capture_output=True, text=True, check=False).stdout.strip()
+
+
+def test_the_template_of_a_new_vault_reaches_an_empty_remote_with_the_next_sync(tmp_path):
+    from tests.integration.test_vault_kinds import WIKI, fresh_repo
+
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path)
+    assert con.create("fresh", path=work, scaffold="on", **WIKI).status_code == 303
+    runtime = con.registry.get("fresh")
+    assert runtime is not None and runtime.worker is not None
+    report = runtime.worker.sync_once()
+    assert report.outcome in {"synced", "pushed"}, report
+    assert _bare_log(tmp_path / "fresh-origin.git") == "chore: scaffold LLM wiki", "the empty remote got its first commit (a fetch of a branch it does not have used to stop the sync)"
+
+
+def test_an_unreachable_remote_is_not_taken_for_an_empty_one(tmp_path):
+    from tests.integration.test_vault_kinds import WIKI, fresh_repo
+
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path)
+    (tmp_path / "fresh-origin.git").rename(tmp_path / "gone.git")  # the remote cannot be reached at all
+    res = con.create("fresh", path=work, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_skipped_remote_unknown" in res.headers["location"]
+    assert not (work / "wiki").exists(), "unknown is not empty: no first commit that might clash with history on the remote"
+    assert subprocess.run(["git", "-C", str(work), "rev-parse", "-q", "--verify", "HEAD"], capture_output=True, check=False).returncode != 0
+
+
+def test_a_repository_without_commits_may_not_be_written_to_until_its_remote_has_been_asked(tmp_path):
+    from tests.integration.test_vault_kinds import fresh_repo
+
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path)
+    assert con.create("fresh", path=work).status_code == 303
+    runtime = con.registry.get("fresh")
+    assert runtime is not None and runtime.worker is not None
+    assert runtime.write_blocker(), "never fetched: a root commit could clash with history on the remote"
+    runtime.worker.sync_once()  # asks the remote: it answers and has no such branch
+    assert runtime.write_blocker() is None, "now the first commit is safe"
+
+
+def test_a_repository_without_commits_whose_remote_has_history_is_told_to_pull_first(tmp_path):
+    from tests.integration.test_vault_kinds import fresh_repo
+
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path, remote_history=True)
+    assert con.create("fresh", path=work).status_code == 303
+    runtime = con.registry.get("fresh")
+    assert runtime is not None and runtime.worker is not None
+    report = runtime.worker.sync_once()
+    assert report.outcome == "attention" and "git pull" in (runtime.worker.status().last_error or "")
+    assert runtime.write_blocker(), "and nothing can be committed in the meantime"
+
+
+# --- a stored token goes to the host it was given for, and only there ---------------------------------------------------------------
+def test_changing_the_host_of_a_vault_does_not_offer_the_stored_token_to_the_new_host(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from obsidian_share.admin.forms import FormError
+
+    con = Console(tmp_path)
+    con.create("main")
+    with con.state.sessions() as session:
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.git_url = "https://old.example/x.git"
+        row.credential_enc = con.state.box.encrypt("the-stored-token")
+        session.commit()
+    admin = VaultAdmin(con.state)
+    local = Path(con.rows()[0].local_path)
+    seen: list[tuple[str | None, bool]] = []
+
+    def fake_test(config, url, branch=None, *, ambient=True):
+        seen.append((config.credential_db_value, ambient))
+        return False, "연결할 수 없습니다"
+
+    monkeypatch.setattr(con.registry, "test_connection", fake_test)
+
+    async def change(url: str, credential: str | None = None) -> str:
+        try:
+            await admin.update_source("main", name="Main", branch="main", git_url=url, local_path=local, credential=credential, clear_credential=False, actor="t", ip="127.0.0.1")
+        except FormError as exc:
+            return "; ".join(exc.errors)
+        return "saved"
+
+    other_host = asyncio.run(change("https://evil.example/y.git"))
+    assert seen[-1] == (None, False), "no stored token and no environment or secret-file token went to the new host"
+    assert "다른 호스트로 보내지 않습니다" in other_host
+    typed = asyncio.run(change("https://new.example/y.git", credential="a-token-for-the-new-host"))
+    assert seen[-1] == ("a-token-for-the-new-host", False), "only the token typed for the new host is used there"
+    same_host = asyncio.run(change("https://old.example/other.git"))
+    assert seen[-1] == ("the-stored-token", True) and "다른 호스트" not in same_host, "the same host keeps its token"
+    assert typed.startswith("연결할 수 없습니다")
+
+
+def test_the_old_token_leaves_the_database_when_the_host_changes_so_a_restart_cannot_send_it_to_the_new_host(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    con = Console(tmp_path)
+    con.create("main")
+    with con.state.sessions() as session:
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.git_url = "https://old.example/x.git"
+        row.credential_enc = con.state.box.encrypt("the-stored-token")
+        session.commit()
+    admin = VaultAdmin(con.state)
+    local = Path(con.rows()[0].local_path)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None, *, ambient=True: (True, "ok"))
+
+    def stored() -> str | None:
+        with con.state.sessions() as session:
+            enc = session.scalar(select(Vault.credential_enc).where(Vault.slug == "main"))
+        return con.state.box.decrypt(enc) if enc else None
+
+    async def change(url: str, credential: str | None = None) -> None:
+        await admin.update_source("main", name="Main", branch="main", git_url=url, local_path=local, credential=credential, clear_credential=False, actor="t", ip="127.0.0.1")
+
+    asyncio.run(change("https://old.example/other.git"))
+    assert stored() == "the-stored-token", "the same host keeps its token"
+    asyncio.run(change("https://new.example/y.git"))
+    assert stored() is None, "a different host: the old token is GONE from the database, not just ignored in memory"
+    asyncio.run(change("https://third.example/z.git", credential="a-token-for-the-third-host"))
+    assert stored() == "a-token-for-the-third-host", "a token typed for the new host is the one that is kept"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -53,6 +55,27 @@ def _backup_sqlite(source: Path, target: Path) -> None:
     src.close()
 
 
+def _backup_once(file: Path, label: str) -> None:
+    """Copy the database aside before it is migrated. The copy is made under a temporary name, checked, and only then
+    renamed into place, so an interrupted copy can never pass for a backup. It is named after the revision AND a
+    fingerprint of its content: the same unchanged database (a crash loop) is backed up once, but a database that
+    was restored or downgraded and has new data in it gets its own copy."""
+    scratch = file.with_name(f".{file.name}.backup-{os.getpid()}.tmp")
+    try:
+        _backup_sqlite(file, scratch)
+        with sqlite3.connect(scratch) as probe:
+            if probe.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise RuntimeError("the database copy failed its integrity check")
+        fingerprint = hashlib.sha256(scratch.read_bytes()).hexdigest()[:12]
+        if any(file.parent.glob(f"{file.name}.bak-{label}-{fingerprint}-*")):
+            return  # this exact state is already backed up
+        backup = file.with_name(f"{file.name}.bak-{label}-{fingerprint}-{int(time.time())}")
+        os.replace(scratch, backup)
+        log.info("database backed up to %s before migrating", backup.name)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
 class DatabaseTooNewError(RuntimeError):
     """The database was written by a newer version of this software (an older image was started on it)."""
 
@@ -82,11 +105,7 @@ def upgrade(url: str) -> None:
                 f"by a NEWER release. Start the newer release again, or restore a backup (<db>.bak-*) and keep it"
             )
         if current != head_revision():
-            label = current or "unversioned"
-            if not any(file.parent.glob(f"{file.name}.bak-{label}-*")):
-                backup = file.with_name(f"{file.name}.bak-{label}-{int(time.time())}")
-                _backup_sqlite(file, backup)
-                log.info("database backed up to %s before migrating", backup.name)
+            _backup_once(file, current or "unversioned")
             for stale in sorted(file.parent.glob(f"{file.name}.bak-*"), key=lambda p: p.stat().st_mtime, reverse=True)[MAX_BACKUPS:]:
                 stale.unlink(missing_ok=True)
     command.upgrade(_config(url), "head")

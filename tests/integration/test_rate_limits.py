@@ -90,7 +90,8 @@ def test_with_no_limits_configured_nothing_is_throttled(tmp_path):
 # --- MCP ------------------------------------------------------------------------------------------------------------
 @pytest.fixture
 def strict(tmp_path):
-    harness = Harness(tmp_path, rate_limit_mcp_read_per_minute=12, rate_limit_mcp_write_per_minute=12)  # burst 3 each
+    # 1 per minute: the burst is still 3, but a slow machine cannot refill a token while the test is making its calls
+    harness = Harness(tmp_path, rate_limit_mcp_read_per_minute=1, rate_limit_mcp_write_per_minute=1)
     with harness.client:
         yield harness
 

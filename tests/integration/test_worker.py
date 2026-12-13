@@ -360,3 +360,54 @@ def test_a_sync_without_any_new_commit_does_not_rescan(env, monkeypatch):
     monkeypatch.setattr(env.index, "rebuild", lambda *a, **kw: calls.append("rebuild"))
     env.worker.sync_once()
     assert calls == [], "HEAD did not move: nothing to re-read"
+
+
+def test_a_local_commit_and_a_remote_change_arriving_in_the_same_cycle_both_reach_the_index(env, plugin, runner):
+    """The pull used to move the 'indexed up to' mark itself, so the commit made by hand in the server clone fell
+    between the old mark and the pulled range and its text stayed stale until a restart."""
+    (env.path / "local.md").write_text(PUBLIC + "made by hand\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "local.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "by hand", "--no-verify")
+    commit_push(runner, plugin, "remote.md", PUBLIC + "from the plugin\n")
+    report = env.worker.sync_once()
+    assert report.outcome in {"synced", "pushed"}, report
+    assert env.index.get("remote.md") is not None, "the pulled commit"
+    assert env.index.get("local.md") is not None and "made by hand" in env.index.get("local.md").text, "the local one too"
+
+
+def test_a_privacy_change_committed_here_and_an_unrelated_remote_commit_in_the_same_cycle_both_reach_the_index(env, plugin, runner):
+    """The rebase rewrites the local commit and moves HEAD: the index must follow the whole range from what it last
+    indexed, or the note that was just made private stays public (and later syncs never look at it again)."""
+    assert env.index.get("a.md").visibility.public
+    (env.path / "a.md").write_text("---\npublish: false\n---\nnow private\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "a.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "make a.md private", "--no-verify")
+    commit_push(runner, plugin, "other.md", PUBLIC + "unrelated\n")
+    env.worker.sync_once()
+    assert env.index.get("other.md") is not None, "the pulled commit"
+    assert not env.index.get("a.md").visibility.public, "the local privacy change"
+    env.worker.sync_once()
+    assert not env.index.get("a.md").visibility.public, "and a later clean sync does not undo it"
+
+
+def test_what_a_retried_push_pulls_reaches_the_index_too(env, plugin, runner, monkeypatch):
+    """The remote moves AFTER the cycle's pull and BEFORE its push: the push is rejected, the retry pulls again, and
+    that second pull's commits must be indexed (it used to be the only place that applied them itself)."""
+    (env.path / "retry.md").write_text(PUBLIC + "retried\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "retry.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "local", "--no-verify")
+    real_push = env.repo.push
+    calls: list[int] = []
+
+    def push_after_the_remote_moved(auth=None):
+        calls.append(1)
+        if len(calls) == 1:
+            commit_push(runner, plugin, "late.md", PUBLIC + "arrived between the pull and the push\n")
+        return real_push(auth)
+
+    monkeypatch.setattr(env.repo, "push", push_after_the_remote_moved)
+    report = env.worker.sync_once()
+    assert len(calls) == 2, "premise: the first push was rejected and retried"
+    assert report.outcome in {"synced", "pushed"}, report
+    assert env.index.get("late.md") is not None, "the commit pulled by the retry"
+    assert env.index.get("retry.md") is not None

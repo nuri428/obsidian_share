@@ -484,7 +484,9 @@ def parse_note(text: str) -> ParsedNote:
     # Without the parser nothing in the body may grant publication (a #public in a code sample would): only the
     # front matter can. Whatever the regex reads still counts, as a reason to HIDE the note.
     tag_source = read.tag_text if read is not None else ""
-    hidden_source = (read.hidden_text + "\n" if read is not None else "") + scannable
+    # (without the parser, the label of a [[link|#tag]] is read by regex as well: a URL in the target would otherwise
+    # swallow it, and a private marker the page shows must still hide the note)
+    hidden_source = (read.hidden_text + "\n" if read is not None else "") + scannable + "\n" + _visible_for_tags(scannable)
     joined_source = read.tag_text_joined if read is not None else ""
     tags = _extract_tags(tag_source, fm)
     comment_only: frozenset[str] = frozenset()

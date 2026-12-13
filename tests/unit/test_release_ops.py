@@ -90,7 +90,7 @@ def test_a_database_from_a_newer_release_is_refused_before_anything_is_written(t
     assert not list(tmp_path.glob("app.db.bak-*")), "a crash loop must not fill the disk with backups"
 
 
-def test_an_upgrade_is_backed_up_once_per_revision_and_only_the_newest_backups_are_kept(tmp_path, monkeypatch):
+def test_an_upgrade_is_backed_up_before_it_runs_and_only_the_newest_backups_are_kept(tmp_path, monkeypatch):
     import itertools
 
     from alembic import command
@@ -99,20 +99,46 @@ def test_an_upgrade_is_backed_up_once_per_revision_and_only_the_newest_backups_a
     monkeypatch.setattr(migrate.time, "time", lambda: next(ticks))
     url, _file = _database_at(tmp_path, "0002")
     migrate.upgrade(url)
-    first = sorted(tmp_path.glob("app.db.bak-0002-*"))
-    assert len(first) == 1, "backed up before the upgrade"
-    # the same old revision again (an older image restarted, then upgraded): a backup of it exists already
-    older = tmp_path / "app.db.bak-0002-1"
-    older.write_bytes(b"an earlier backup of this revision")
-    command.downgrade(migrate._config(url), "0002")
-    migrate.upgrade(url)
-    assert sorted(tmp_path.glob("app.db.bak-0002-*")) == sorted([*first, older]), "no new copy: one per revision, not one per start"
+    assert len(list(tmp_path.glob("app.db.bak-0002-*"))) == 1, "backed up before the upgrade"
+    assert not list(tmp_path.glob(".app.db.backup-*")), "the temporary copy is gone"
     for index in range(8):
-        stale = tmp_path / f"app.db.bak-old{index}-{index}"
-        stale.write_bytes(b"x")
+        (tmp_path / f"app.db.bak-old{index}-{index}").write_bytes(b"x")
     command.downgrade(migrate._config(url), "0001")
     migrate.upgrade(url)
-    assert len(list(tmp_path.glob("app.db.bak-*"))) <= migrate.MAX_BACKUPS
+    assert len(list(tmp_path.glob("app.db.bak-*"))) == migrate.MAX_BACKUPS, "exactly the newest ones remain"
+
+
+def test_a_restored_database_with_new_data_gets_its_own_backup_even_at_a_revision_that_was_backed_up_before(tmp_path, monkeypatch):
+    import itertools
+    import sqlite3
+
+    ticks = itertools.count(1_700_000_000)
+    monkeypatch.setattr(migrate.time, "time", lambda: next(ticks))
+    _url, file = _database_at(tmp_path, "0002")
+    migrate._backup_once(file, "0002")
+    migrate._backup_once(file, "0002")
+    assert len(list(tmp_path.glob("app.db.bak-0002-*"))) == 1, "the same unchanged database is copied once (a crash loop)"
+    with sqlite3.connect(file) as connection:
+        connection.execute("CREATE TABLE operator_notes (text TEXT)")
+        connection.execute("INSERT INTO operator_notes VALUES ('data written after the first backup')")
+    migrate._backup_once(file, "0002")
+    assert len(list(tmp_path.glob("app.db.bak-0002-*"))) == 2, "new data: a new recovery point, not a skipped one"
+
+
+def test_an_interrupted_backup_never_passes_for_one(tmp_path, monkeypatch):
+    _url, file = _database_at(tmp_path, "0002")
+
+    def fail_halfway(source, target):
+        target.write_bytes(b"half a database")
+        raise OSError("disk full (simulated)")
+
+    monkeypatch.setattr(migrate, "_backup_sqlite", fail_halfway)
+    with pytest.raises(OSError, match="disk full"):
+        migrate._backup_once(file, "0002")
+    assert not list(tmp_path.glob("app.db.bak-*")) and not list(tmp_path.glob(".app.db.backup-*")), "no partial file is left to be mistaken for a backup"
+    monkeypatch.undo()
+    migrate._backup_once(file, "0002")
+    assert len(list(tmp_path.glob("app.db.bak-0002-*"))) == 1, "and the next attempt is not blocked by the failed one"
 
 
 # --- git commands can be stopped at shutdown ---------------------------------------------------------------------------------
@@ -123,7 +149,7 @@ def test_a_running_git_command_is_stopped_when_the_server_shuts_down(tmp_path):
     def slow() -> None:
         started = time.monotonic()
         try:
-            runner.run(None, "-c", "alias.slow=!sleep 30", "slow", timeout=60)
+            runner.run(None, "-c", "alias.slow=!sleep 30", "slow", timeout=60, interruptible=True)
         except GitError as exc:
             outcome.append((str(exc), time.monotonic() - started))
 
@@ -132,6 +158,7 @@ def test_a_running_git_command_is_stopped_when_the_server_shuts_down(tmp_path):
     deadline = time.monotonic() + 5
     while not runner._running and time.monotonic() < deadline:
         time.sleep(0.02)
+    time.sleep(0.3)  # git is running its alias; stopping a command that has only just been spawned is the next test
     assert runner.abort_running() == 1
     worker.join(timeout=10)
     assert not worker.is_alive(), "the command ended instead of running its 30 seconds"
@@ -159,7 +186,7 @@ def test_a_command_whose_process_group_does_not_exist_yet_is_still_stopped(tmp_p
 
     def slow() -> None:
         try:
-            runner.run(None, "-c", "alias.slow=!sleep 30", "slow", timeout=60)
+            runner.run(None, "-c", "alias.slow=!sleep 30", "slow", timeout=60, interruptible=True)
         except GitError as exc:
             results.append(str(exc))
 
@@ -190,3 +217,15 @@ def test_a_failed_clone_names_the_cause_an_operator_can_act_on(stderr, expected)
     message = describe_clone_failure(stderr, "release")
     assert expected in message
     assert "fatal" not in message and "https://" not in message, "git's own text (hosts, paths) never reaches the page"
+
+
+def test_a_backup_that_is_not_a_usable_database_is_refused_and_never_kept(tmp_path, monkeypatch):
+    _url, file = _database_at(tmp_path, "0002")
+
+    def writes_garbage(source, target):
+        target.write_bytes(b"this is not an sqlite database " * 40)
+
+    monkeypatch.setattr(migrate, "_backup_sqlite", writes_garbage)
+    with pytest.raises(Exception, match="not a database|malformed|integrity"):
+        migrate._backup_once(file, "0002")
+    assert not list(tmp_path.glob("app.db.bak-*")) and not list(tmp_path.glob(".app.db.backup-*"))

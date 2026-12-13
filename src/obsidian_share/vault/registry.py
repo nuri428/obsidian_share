@@ -36,6 +36,7 @@ from obsidian_share.vault.source import SourceError, resolve_source
 from obsidian_share.vault.visibility import PublishRules
 
 log = logging.getLogger(__name__)
+_NO_SECRETS = Path("/nonexistent/obsidian-share/no-secrets")  # a secrets directory that holds nothing
 SYNC_THREADS = 8
 
 
@@ -74,7 +75,7 @@ class VaultRegistry:
         self._started = False
 
     # ---- credentials -------------------------------------------------------------
-    def auth_for(self, config: VaultConfig, url: str | None) -> RemoteAuth | None:
+    def auth_for(self, config: VaultConfig, url: str | None, *, ambient: bool = True) -> RemoteAuth | None:
         """Credential pinned to the host of ``url``. Only https remotes use tokens (ssh uses keys).
 
         ``url`` must be a value fixed at adoption/clone time (never the live ``.git/config``), or
@@ -86,8 +87,10 @@ class VaultRegistry:
             host = host_of(url)
         except ValueError:
             return None
+        # ambient=False: only the credential the administrator typed just now. Environment and secret-file tokens
+        # belong to the host they were provisioned for and must not be tried on an address nobody has accepted yet.
         credential = resolve_credential(
-            config.slug, host=host, env=self._env, secrets_dir=self._secrets_dir,
+            config.slug, host=host, env=self._env if ambient else {}, secrets_dir=self._secrets_dir if ambient else _NO_SECRETS,
             db_value=config.credential_db_value,
         )
         return RemoteAuth(credential, host) if credential else None
@@ -262,14 +265,14 @@ class VaultRegistry:
         """A vault that was never created (the attempt failed) must not stay on the dashboard as "could not load"."""
         self._failures.pop(slug, None)
 
-    def test_connection(self, config: VaultConfig, url: str, branch: str | None = None) -> tuple[bool, str]:
+    def test_connection(self, config: VaultConfig, url: str, branch: str | None = None, *, ambient: bool = True) -> tuple[bool, str]:
         """Blocking ``git ls-remote``. The message is deliberately generic: git's own error text
         would turn this button into a probe of internal hosts."""
         try:
             validated = self._url_validator(url)
         except ValueError as exc:
             return False, f"저장소 주소를 사용할 수 없습니다: {exc}"
-        auth = self.auth_for(config, validated)
+        auth = self.auth_for(config, validated, ambient=ambient)
         try:
             result = self._runner_factory(config.slug).run(
                 None, "ls-remote", "--heads", "--", validated,

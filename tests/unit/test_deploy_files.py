@@ -168,3 +168,47 @@ def test_the_llm_wiki_skill_is_well_formed_and_names_only_real_tools():
     assert {"obsidian_lint", "obsidian_recent_changes", "obsidian_note_history"} <= mentioned
     for must in ("confirm_public", "expected_sha", "Conflict", "private", "SCHEMA.md", "sources"):
         assert must in skill, must
+
+
+def _dockerignored(name: str) -> bool:
+    """A tiny model of .dockerignore: patterns in order, the last match wins, '!' re-includes."""
+    import fnmatch
+
+    ignored = False
+    for line in (ROOT / ".dockerignore").read_text().splitlines():
+        pattern = line.strip()
+        if not pattern or pattern.startswith("#"):
+            continue
+        negate = pattern.startswith("!")
+        if fnmatch.fnmatch(name, pattern.lstrip("!")):
+            ignored = not negate
+    return ignored
+
+
+def test_every_file_the_image_build_needs_is_copied_and_not_ignored():
+    """The wheel is told to carry LICENSE and THIRD_PARTY_NOTICES.md (pyproject.toml): the build stage copies only
+    what the Dockerfile names, and a pattern that matches nothing makes the build backend refuse."""
+    docker = (ROOT / "Dockerfile").read_text()
+    copied = {name for line in docker.splitlines() if line.startswith("COPY pyproject.toml") for name in line.split()[1:-1]}
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    needed = {"pyproject.toml", "uv.lock", project["readme"], *project["license-files"]}
+    assert needed <= copied, f"not copied into the build stage: {needed - copied}"
+    assert not [name for name in needed if _dockerignored(name)], f"excluded by .dockerignore: {[n for n in needed if _dockerignored(n)]}"
+
+
+def test_the_wheel_builds_from_exactly_what_the_image_copies_and_not_without_the_license_files(tmp_path):
+    import shutil
+    import subprocess
+
+    def build(without: str | None) -> subprocess.CompletedProcess[str]:
+        context = tmp_path / (without or "full")
+        context.mkdir()
+        for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+            if name != without:
+                shutil.copy(ROOT / name, context / name)
+        shutil.copytree(ROOT / "src", context / "src", ignore=shutil.ignore_patterns("__pycache__"))
+        return subprocess.run(["uv", "build", "--wheel", "--out-dir", str(context / "dist")], cwd=context, capture_output=True, text=True, timeout=180, check=False)
+
+    assert build(None).returncode == 0
+    refused = build("LICENSE")
+    assert refused.returncode != 0 and "LICENSE" in (refused.stderr + refused.stdout), "premise: a missing license file breaks the build"

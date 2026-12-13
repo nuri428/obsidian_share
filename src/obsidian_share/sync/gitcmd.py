@@ -260,6 +260,7 @@ class GitRunner:
         self._known_hosts = known_hosts
         self._timeout = default_timeout
         self._running: set[subprocess.Popen[str]] = set()
+        self._interruptible: set[subprocess.Popen[str]] = set()  # the running ones that talk to a remote
         self._stopped: set[subprocess.Popen[str]] = set()  # the ones abort_running() signalled
         self._running_lock = threading.Lock()
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -361,6 +362,7 @@ class GitRunner:
         input_text: str | None = None,
         raw: bool = False,
         git_dir: Path | None = None,
+        interruptible: bool | None = None,
     ) -> GitResult:
         """Run git. ``raw=True`` skips the neutralising ``-c`` flags (only for read-only config
         inspection, which executes nothing). ``git_dir`` pins ``--git-dir/--work-tree`` so git
@@ -383,7 +385,9 @@ class GitRunner:
                 "OBS_SHARE_PIN_HOST": pin_host.lower(),
             }
             secrets = (credential.token,)
-        stdout, stderr, code = self._execute(command, extra, input_text, timeout)
+        if interruptible is None:
+            interruptible = _talks_to_a_remote(args)
+        stdout, stderr, code = self._execute(command, extra, input_text, timeout, interruptible)
         truncated = len(stdout) > MAX_OUTPUT_CHARS or len(stderr) > MAX_OUTPUT_CHARS
         result = GitResult(code, stdout[:MAX_OUTPUT_CHARS], redact(stderr[:MAX_OUTPUT_CHARS], secrets=secrets))
         if check and truncated:
@@ -399,7 +403,7 @@ class GitRunner:
         return result
 
     def _execute(
-        self, command: list[str], extra: Mapping[str, str], input_text: str | None, timeout: float | None
+        self, command: list[str], extra: Mapping[str, str], input_text: str | None, timeout: float | None, interruptible: bool = False
     ) -> tuple[str, str, int]:
         try:
             process = subprocess.Popen(
@@ -417,6 +421,8 @@ class GitRunner:
             raise GitError("git could not be started", detail=redact(str(exc))) from None
         with self._running_lock:
             self._running.add(process)
+            if interruptible:
+                self._interruptible.add(process)
         try:
             stdout, stderr = process.communicate(
                 input=input_text, timeout=self._timeout if timeout is None else timeout
@@ -427,6 +433,7 @@ class GitRunner:
         finally:
             with self._running_lock:
                 self._running.discard(process)
+                self._interruptible.discard(process)
                 was_stopped = process in self._stopped
                 self._stopped.discard(process)
         if was_stopped and process.returncode != 0:
@@ -434,11 +441,12 @@ class GitRunner:
         return stdout, stderr, process.returncode
 
     def abort_running(self) -> int:
-        """Stop every git command in flight (SIGTERM to its process group): a shutdown must not wait out a
-        network timeout. Returns how many were signalled. The interrupted operation fails like any other
-        failed one: nothing is left half-applied that the next start cannot sort out."""
+        """Stop the git commands in flight that talk to a remote (SIGTERM to the process group): a shutdown must not
+        wait out a network timeout. Returns how many were signalled. Commands that change the working tree (a rebase,
+        a merge, a commit) are NEVER interrupted: they finish within moments and a half-done one would leave the
+        repository in a state the next start has to untangle."""
         with self._running_lock:
-            processes = list(self._running)
+            processes = list(self._interruptible)
             self._stopped.update(processes)  # only these: the runner stays usable (a vault can be switched off and on)
         for process in processes:
             try:
@@ -448,6 +456,22 @@ class GitRunner:
                 with contextlib.suppress(ProcessLookupError):
                     process.terminate()
         return len(processes)
+
+
+_NETWORK_COMMANDS = frozenset({"fetch", "push", "clone", "ls-remote", "pull"})
+
+
+def _talks_to_a_remote(args: Sequence[str]) -> bool:
+    """Is the git subcommand in ``args`` one that waits for a remote? (options and ``-c key=value`` come first)"""
+    skip = False
+    for token in args:
+        if skip:
+            skip = False
+        elif token in {"-c", "-C"}:
+            skip = True
+        elif not token.startswith("-"):
+            return token in _NETWORK_COMMANDS
+    return False
 
 
 def _terminate_group(process: subprocess.Popen[str]) -> None:

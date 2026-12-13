@@ -404,3 +404,44 @@ def test_ssh_remotes_are_refused_with_an_explanation_because_they_could_never_au
     message about the access token."""
     with pytest.raises(ValueError, match="https://.*access token"):
         validate_remote_url(url)
+
+
+# --- what a shutdown may interrupt ------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "args,network",
+    [
+        (("fetch", "--no-tags", "origin"), True), (("push", "origin", "HEAD:refs/heads/main"), True), (("clone", "--", "u", "d"), True),
+        (("ls-remote", "--heads", "--", "u"), True), (("-c", "user.name=x", "pull"), True), (("--literal-pathspecs", "fetch", "origin"), True),
+        (("rebase", "origin/main"), False), (("merge", "--ff-only", "x"), False), (("commit", "--only", "--", "a.md"), False),
+        (("add", "-A", "--", "a.md"), False), (("reset", "--hard"), False), (("rev-parse", "HEAD"), False),
+        (("-c", "alias.fetch=!sleep 1", "log"), False), ((), False),
+    ],
+)
+def test_only_commands_that_wait_for_a_remote_are_interruptible(args, network):
+    from obsidian_share.sync.gitcmd import _talks_to_a_remote
+
+    assert _talks_to_a_remote(args) is network
+
+
+def test_a_shutdown_leaves_a_command_that_changes_the_working_tree_alone(tmp_path):
+    import threading
+    import time
+
+    from obsidian_share.sync.gitcmd import GitRunner
+
+    runner = GitRunner(home=tmp_path / "home")
+    finished: list[float] = []
+
+    def local_work() -> None:
+        started = time.monotonic()
+        runner.run(None, "-c", "alias.slow=!sleep 1.5", "slow", timeout=30)  # not a network subcommand: not interruptible
+        finished.append(time.monotonic() - started)
+
+    worker = threading.Thread(target=local_work)
+    worker.start()
+    while not runner._running:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert runner.abort_running() == 0, "nothing the shutdown may stop"
+    worker.join(timeout=15)
+    assert finished and finished[0] >= 1.4, "it ran to its end instead of being cut off half-way"

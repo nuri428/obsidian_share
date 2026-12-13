@@ -195,6 +195,7 @@ class GitRepo:
         self.remote = remote
         self.expected_remote = expected_remote
         self._url_validator = url_validator
+        self._first_commit_verified = False
         self._settings = sync_settings or SyncSettings()
         self._sleep = sleep
         self._lock_retries = lock_retries
@@ -313,17 +314,21 @@ class GitRepo:
             problems.append(Problem("unborn", "브랜치에 아직 커밋이 없습니다"))
         return RepoState(branch, head, remote_url, tuple(problems))
 
-    def _first_commit_is_safe(self) -> bool:
-        """A branch without a commit may take its FIRST one only if there is no history to fetch: with a remote
-        branch already known, a root commit made here would be unrelated to it and the next pull would refuse."""
-        known = self._git("rev-parse", "-q", "--verify", self._remote_ref, check=False)
-        return known.returncode != 0
+    def mark_first_commit_verified(self) -> None:
+        """The remote was asked and has no such branch: this repository may make the first commit of it."""
+        self._first_commit_verified = True
+
+    def first_commit_allowed(self) -> bool:
+        """A branch without a commit may take its FIRST one only when that cannot clash with history somewhere else:
+        the repository has no remote at all, or the remote was asked and is empty. "Never fetched" is not enough: a
+        root commit made here would be unrelated to history on the remote and the next pull would refuse."""
+        return self._first_commit_verified or self.remote_url() is None
 
     def ensure_writable(self, *, ignore: Sequence[str] = ("locked", "no_remote")) -> RepoState:
         """Raise unless local writes are safe. A held lock is retried by the write itself, and a
         vault without a remote is a legitimate local-only vault."""
         state = self.preflight()
-        blocking = [p for p in state.problems if p.code not in ignore and not (p.code == "unborn" and self._first_commit_is_safe())]
+        blocking = [p for p in state.problems if p.code not in ignore and not (p.code == "unborn" and self.first_commit_allowed())]
         if blocking:
             raise RepoStateError(blocking)
         return state
@@ -534,6 +539,10 @@ class GitRepo:
         try:
             self.fetch(auth)
         except GitError as exc:
+            if "couldn't find remote ref" in (exc.detail or "").lower():
+                # the remote answered and has no such branch yet (an empty repository): nothing to pull, and what is
+                # committed here is pushed as the branch's first commit
+                return PullResult("no_remote_branch", old, old)
             return PullResult(classify_remote_error(exc.detail), old, old, detail=exc.detail)
         ahead, behind = self.ahead_behind()
         if behind == 0:

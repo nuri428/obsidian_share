@@ -660,3 +660,16 @@ def test_every_tag_the_form_accepts_round_trips_through_the_body_parser():
             continue
         assert tag in parse_note(f"# T\nbody #{tag}\n").tags or tag in {t for t in parse_note(f"# T\nbody #{tag}\n").tags}, tag
         assert accepted == [tag]
+
+
+def test_a_private_marker_in_the_label_of_a_link_to_a_url_still_hides_a_note_the_parser_could_not_read():
+    """Past the parser's limits a regex reads the body: the URL in `[[https://example.com|#private]]` swallowed the
+    label (and its tag) as one 'URL' there, so a note that was private stayed private only while it was small."""
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_BRACKETS, parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    rules = PublishRules(default_policy="opt_in", private_tags=("private",))
+    big = "```\n" + "[" * (MAX_TOKEN_PARSE_BRACKETS + 1) + "\n```\n"
+    for body in (f"---\npublish: true\n---\n# T\n[[https://example.com|#private]]\n{big}", "---\npublish: true\n---\n# T\n[[https://example.com|#private]]\n"):
+        assert not evaluate("a.md", parse_note(body), rules).public, body[-30:]
+    assert evaluate("a.md", parse_note(f"---\npublish: true\n---\n# T\n[[https://example.com|nothing]]\n{big}"), rules).public, "no marker, no veto"

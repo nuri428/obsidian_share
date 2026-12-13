@@ -23,6 +23,7 @@ from obsidian_share.db.mapping import row_to_config, rules_of, sync_of, write_ru
 from obsidian_share.db.models import Vault
 from obsidian_share.db.session import rows_affected
 from obsidian_share.mcp.notes import atomic_write
+from obsidian_share.sync.gitcmd import host_of
 from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.paths import resolve_in_vault
@@ -37,6 +38,15 @@ log = logging.getLogger(__name__)
 class _ScaffoldConflictError(Exception):
     """A scaffold target appeared between the check and the write: the existing file must be left alone."""
 _DUPLICATE = "같은 슬러그의 볼트가 이미 있거나, 다른 볼트의 디렉터리와 겹칩니다"
+
+
+def _host_of(url: str | None) -> str | None:
+    if not url:
+        return None
+    try:
+        return host_of(url)
+    except ValueError:
+        return None
 
 
 class VaultAdmin:
@@ -101,12 +111,12 @@ class VaultAdmin:
             return "scaffold_skipped_read_only"
         # a repository without its first commit: only if the remote has no history either (else the root commit made
         # here would be unrelated to it). Clone the remote instead.
-        if (
-            runtime.repo is not None
-            and not await asyncio.to_thread(self._has_commits, runtime)
-            and await asyncio.to_thread(runtime.worker.remote_has_history)
-        ):
-            return "scaffold_skipped_not_empty"
+        if runtime.repo is not None and not await asyncio.to_thread(self._has_commits, runtime):
+            verdict = await asyncio.to_thread(runtime.worker.remote_has_history)
+            if verdict is None:
+                return "scaffold_skipped_remote_unknown"  # could not ask: unknown is not empty, so nothing is created
+            if verdict:
+                return "scaffold_skipped_not_empty"
         if any(record.path.lower() != "readme.md" for record in runtime.index.snapshot().records()):  # a fresh repo has one
             return "scaffold_skipped_not_empty"
         files = profile_for(data.kind).scaffold(wiki_dir=data.wiki_dir, private_tags=data.private_tags)
@@ -208,7 +218,13 @@ class VaultAdmin:
         if row is None:
             raise KeyError(slug)
         old, warnings = self.config_of(row)
-        new_credential = None if clear_credential else (credential or old.credential_db_value)
+        host_changed = _host_of(old.git_url) != _host_of(git_url) and old.git_url is not None and git_url is not None
+        # A stored token was given for ONE host. Pointing the vault at another host must not carry it along (a typo or a
+        # hostile address would receive it at the very first connection test): the administrator enters one for the new host.
+        inherited = None if host_changed else old.credential_db_value
+        new_credential = None if clear_credential else (credential or inherited)
+        # ... and it must leave the DATABASE too: left there, the next restart would load it and send it to the new host
+        clear_credential = clear_credential or (host_changed and not credential)
         new = replace(
             old, name=name, branch=branch, git_url=git_url,
             local_path=local_path if old.source_type == "local" else old.local_path,
@@ -218,8 +234,10 @@ class VaultAdmin:
             old.local_path, old.git_url, old.branch, old.credential_db_value
         )
         if new.git_url and (new.git_url != old.git_url or new.branch != old.branch):
-            ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch)
+            ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch, ambient=not host_changed)
             if not ok:
+                if host_changed and not credential:
+                    message += " (저장된 접근 토큰은 다른 호스트로 보내지 않습니다. 이 주소의 접근 토큰을 함께 입력하세요)"
                 raise FormError([message])
             runtime = self.registry.get(slug)
             if old.git_url and new.git_url != old.git_url and runtime is not None and runtime.repo is not None:

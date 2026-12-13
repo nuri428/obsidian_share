@@ -144,15 +144,24 @@ class SyncWorker:
         self._op_lock.release()
         return True
 
-    def remote_has_history(self) -> bool:
-        """Fetch the branch; True if the remote already has commits on it. Used before the FIRST commit of a repository
-        that has none yet: with history on the remote, a root commit made here would be unrelated to it."""
+    def remote_has_history(self) -> bool | None:
+        """May this repository, which has no commit yet, make its FIRST one? A root commit made here would be
+        unrelated to history that already exists on the remote and every later pull would refuse.
+
+        ``False``: safe (no remote at all, or the remote answered and has no such branch); the repository is then
+        marked as verified. ``True``: the remote has history. ``None``: could not be asked (authentication, network):
+        unknown, which is NOT the same as empty, so nothing is created."""
+        if self.repo.remote_url() is None:
+            return False
         with self._op_lock:
             try:
                 self.repo.fetch(self._auth())
-            except GitError:
-                return False  # no remote, an unreachable one, or one that has no such branch yet: nothing to be unrelated to
-            return not self.repo._first_commit_is_safe()
+            except GitError as exc:
+                if "couldn't find remote ref" in (exc.detail or "").lower():
+                    self.repo.mark_first_commit_verified()
+                    return False
+                return None
+            return True
 
     def _current_head(self) -> str | None:
         try:
@@ -238,6 +247,8 @@ class SyncWorker:
 
     def _sync_server(self) -> SyncReport:
         auth = self._auth()
+        if (waiting := self._first_commit_problem()) is not None:
+            return waiting
         with self._op_lock:
             pull = self.repo.pull(auth)
             if (report := self._pull_problem(pull)) is not None:
@@ -248,6 +259,18 @@ class SyncWorker:
         if self.settings.auto_push and (report := self._push_with_retries(auth)) is not None:
             return report
         return self._finish("synced")
+
+    def _first_commit_problem(self) -> SyncReport | None:
+        """A repository with no commit yet is pulled into by nobody (git cannot fast-forward an unborn branch here),
+        so say what is the matter instead of leaving the operator with "no commit yet"."""
+        if self._current_head() is not None or self.repo.first_commit_allowed():
+            return None
+        verdict = self.remote_has_history()
+        if verdict is False:
+            return None  # empty remote: the first commit may come from here
+        if verdict is True:
+            return self._finish("attention", "원격 저장소에는 이력이 있는데 이 저장소에는 아직 커밋이 없습니다. 서버의 저장소에서 git pull로 먼저 맞추세요")
+        return self._finish("error", "원격 저장소에 연결하지 못해, 이력이 있는지 확인할 때까지 첫 커밋을 보류했습니다")
 
     def _follow_head(self) -> None:
         """Commits made in the server's own working tree (a human resolving a conflict with ``git rebase``, a
@@ -291,14 +314,13 @@ class SyncWorker:
         return None
 
     def _apply(self, pull: PullResult) -> None:
-        if pull.status not in _APPLIED:
-            return
-        if pull.rescan:
+        """Only the unusual case lives here (no change list: re-scan everything). Otherwise ``_follow_head`` brings
+        the index from the commit it last indexed to the current HEAD: that range holds the pulled commits AND any
+        commit made in this clone meanwhile. Moving the mark here first would hide those local commits from it."""
+        if pull.status in _APPLIED and pull.rescan:
             log.warning("vault %s: change list unavailable, re-scanning the whole vault", self.label)
             self.index.rebuild()
-        else:
-            self._apply_paths(pull.changed, pull.removed)
-        self._last_head = pull.new_head
+            self._last_head = pull.new_head
 
     def _apply_range(self, old: str, new: str) -> None:
         try:
@@ -369,6 +391,7 @@ class SyncWorker:
                 if (report := self._pull_problem(pull)) is not None:
                     return report
                 self._apply(pull)
+                self._follow_head()  # what this pull brought, and any commit made here meanwhile
         return self._finish("attention", "push가 반복해서 거부되었습니다: 원격이 계속 바뀌고 있습니다")
 
     def _blocked(self, problems: Sequence[Problem]) -> SyncReport:
