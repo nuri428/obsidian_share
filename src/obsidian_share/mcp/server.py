@@ -50,12 +50,13 @@ private notes alike; every note reports its `visibility` (what the anonymous web
 Workflow: obsidian_search_notes / obsidian_list_notes -> obsidian_read_note (gives `sha`) ->
 obsidian_update_note(expected_sha=sha). Prefer obsidian_append_to_note for additions. Paths are vault-relative and end in .md. Wikilinks use
 [[Note Name]]. Every write becomes a git commit. Making a private note public needs
-confirm_public=true; do that only when the user asked to publish.
+confirm_public=true; do that only for content that is meant to be public (the user asked to publish it, or it
+is a page of an LLM wiki, whose wiki folder is public by design: see `publication` in obsidian_vault_status).
 """
 
 Vault = Annotated[str | None, Field(description="Vault slug. Optional when the token can use only one vault or the default vault.")]
 Path_ = Annotated[str, Field(description="Vault-relative note path ending in .md, e.g. 'projects/Plan.md'.", min_length=1, max_length=400)]
-Confirm = Annotated[bool, Field(description="Set true ONLY if the user asked to publish: it allows this change to make a private note public on the open website.")]
+Confirm = Annotated[bool, Field(description="Set true ONLY for content meant to be public (the user asked to publish it, or it belongs in an LLM wiki's public folder): it allows this change to make a private note public on the open website.")]
 Visibility = Annotated[Literal["all", "public", "private"], Field(description="Filter by what the anonymous website shows. Default 'all'.")]
 
 READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
@@ -131,7 +132,7 @@ def build_mcp(
     async def list_vaults() -> dict[str, Any]:
         """List the vaults this token can use.
 
-        Returns {vaults: [{slug, name, notes, default, writable, read_only_reason}]}."""
+        Returns {vaults: [{slug, name, notes, kind: obsidian|llm_wiki, wiki_dir?, default, writable, read_only_reason}]}."""
         return await _guard(_now(lambda: service.list_vaults(_caller())))
 
     @mcp.tool(name="obsidian_list_notes", annotations=READ)
@@ -189,7 +190,9 @@ def build_mcp(
     async def vault_status(vault: Vault = None) -> dict[str, Any]:
         """Sync state of a vault.
 
-        Returns {slug, name, notes, writable, read_only_reason, warnings, sync: {state, last_error, last_sync_at, unpushed_commits}}."""
+        Returns {slug, name, notes, kind, wiki_dir?, publication: {public_folder, private_tags, public_tags}, writable,
+        read_only_reason, warnings, sync: {state, last_error, last_sync_at, unpushed_commits}}.
+        `publication` tells what the website publishes: for an LLM wiki only `public_folder`, minus pages tagged with a private tag."""
         return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
 
     @mcp.tool(name="obsidian_recent_changes", annotations=READ)

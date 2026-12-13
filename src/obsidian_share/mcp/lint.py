@@ -36,7 +36,13 @@ def lint_vault(
     regular = [r for r in notes if r.path not in special]
     found: dict[str, list[Any]] = {}
 
-    found["orphans"] = [r.path for r in regular if not snap.backlinks(r.path)]
+    # "nobody links here" as a VISITOR sees it when the scope is the published folder: a link from a private
+    # note does not make a public page reachable on the website
+    found["orphans"] = [
+        r.path for r in regular
+        if (r.visibility.public or not scope_is_public)  # a hidden page is not on the site: hidden_by_rules covers it
+        and not snap.backlinks(r.path, public_only=scope_is_public)
+    ]
     found["broken_links"] = sorted(
         ({"path": r.path, "target": target} for r in notes for target in snap.unresolved(r.path)),
         key=lambda item: (item["path"], item["target"]),
@@ -49,9 +55,14 @@ def lint_vault(
     for record in notes:
         if not record.visibility.public:
             continue
-        for target in snap.outlinks(record.path):
+        seen: set[str] = set()
+        for link in record.parsed.links:
+            target = snap.resolve_from(record.path, link)
+            if target is None or target in seen or snap.resolve_from(record.path, link, public_only=True) is not None:
+                continue  # the website resolves it to a public page (a public namesake wins): nothing dead
             linked = snap.get(target)
             if linked is not None and not linked.visibility.public:
+                seen.add(target)
                 leaks.append({"path": record.path, "target": target})
     found["public_links_to_private"] = sorted(leaks, key=lambda item: (item["path"], item["target"]))
     by_title: dict[str, list[str]] = defaultdict(list)

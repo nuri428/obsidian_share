@@ -146,6 +146,7 @@ def parse_rules(form: Form, *, current: PublishRules, is_admin: bool) -> Publish
         private_tags=tuple(private_tags),  # type: ignore[arg-type]
         include_globs=tuple(include),  # type: ignore[arg-type]
         exclude_globs=tuple(exclude),  # type: ignore[arg-type]
+        scope=current.scope,  # follows from the vault kind and folder: not editable here
     )
     if not is_admin and (wider := widening(current, rules)):
         raise FormError([f"공개 범위를 넓힐 수 있는 변경은 관리자만 저장할 수 있습니다: {', '.join(wider)}"])

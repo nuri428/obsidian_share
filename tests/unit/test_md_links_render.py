@@ -25,6 +25,7 @@ def snapshot(tmp_path: Path):
         "wiki/embedded/inner.md": PUBLIC + "[sibling](peer.md) ![pic](inner.png)\n",
         "wiki/embedded/peer.md": PUBLIC + "# Peer\n",
         "people/ada.md": "# Ada\nprivate\n",
+        "wiki/img-user.md": PUBLIC + "![the chart](img/flow.png)\n",  # a PUBLIC page embeds it: the site serves it
     }
     for rel, text in files.items():
         path = tmp_path / rel

@@ -187,11 +187,49 @@ def test_kind_folder_and_rules_survive_a_server_restart(tmp_path):
     path = con.make_vault_dir("kb", wiki_files())
     assert con.create("kb", path=path, kind="llm_wiki", wiki_dir="wiki", private_tags="private, internal").status_code == 303
     assert con.create("plain", path=con.make_vault_dir("plain")).status_code == 303
+    custom = con.make_vault_dir("custom", {"지식/위키/index.md": "# I\n", "지식/위키/a.md": "# A\n", "wiki/not-here.md": "---\npublish: true\n---\n# N\n"})
+    assert con.create("custom", path=custom, kind="llm_wiki", wiki_dir="지식/위키", private_tags="private").status_code == 303
 
     restarted = create_production_app(con.settings, runner_factory=lambda _slug: make_runner(tmp_path), url_validator=lambda url: url, env={})
     registry = restarted.state.admin.registry
     wiki, plain = registry.get("kb").config, registry.get("plain").config
     assert (wiki.kind, wiki.wiki_dir, wiki.rules.include_globs, wiki.rules.private_tags, wiki.rules.public_tags) == ("llm_wiki", "wiki", ("wiki/**",), ("private", "internal"), ())
-    assert (plain.kind, plain.rules.include_globs) == ("obsidian", ())
+    assert (plain.kind, plain.rules.include_globs, plain.rules.scope) == ("obsidian", (), "")
+    assert wiki.rules.scope == "wiki/", "the publication boundary is rebuilt from kind and folder, not stored"
+    other = registry.get("custom")
+    assert (other.config.wiki_dir, other.config.rules.scope, other.config.rules.include_globs) == ("지식/위키", "지식/위키/", ("지식/위키/**",))
+    snap = other.index.snapshot()
+    assert {p for p in snap.paths() if snap.get(p).visibility.public} == {"지식/위키/index.md", "지식/위키/a.md"}, "the default folder is NOT public in a vault with another folder"
     snapshot = registry.get("kb").index.snapshot()
     assert {p for p in snapshot.paths() if snapshot.get(p).visibility.public} == {"wiki/a.md", "wiki/sub/deep.md"}
+
+
+def test_a_scaffold_never_overwrites_a_path_the_index_skipped(tmp_path):
+    """The index sees no notes, but SCHEMA.md exists (here a symlink, which the indexer ignores)."""
+    con = Console(tmp_path)
+    path = empty_git_vault(tmp_path)
+    secret = tmp_path / "outside-secret.txt"
+    secret.write_text("do not touch", encoding="utf-8")
+    (path / "SCHEMA.md").symlink_to(secret)
+    res = con.create("kb", path=path, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_skipped_not_empty" in res.headers["location"]
+    assert secret.read_text(encoding="utf-8") == "do not touch" and not (path / "wiki").exists()
+
+
+def test_a_failed_scaffold_commit_leaves_the_work_tree_and_the_git_index_as_they_were(tmp_path, monkeypatch):
+    from obsidian_share.sync.gitcmd import GitError
+    from obsidian_share.sync.repo import GitRepo
+
+    def add_then_fail(self, paths, message, *, author=None):
+        self._git("add", "--", *paths)  # the real first half of a commit: it leaves the files staged
+        raise GitError("commit", "simulated failure after staging")
+
+    monkeypatch.setattr(GitRepo, "commit_paths", add_then_fail)
+    con = Console(tmp_path)
+    path = empty_git_vault(tmp_path)
+    res = con.create("kb", path=path, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_failed" in res.headers["location"]
+    runner = make_runner(tmp_path)
+    assert runner.run(path, "status", "--porcelain").stdout.strip() == "", "nothing staged, nothing untracked"
+    assert not (path / "wiki").exists() and not (path / "raw").exists() and not (path / "SCHEMA.md").exists(), "files and the folders it created are gone"
+    assert (path / ".gitkeep").exists(), "what was there before is untouched"

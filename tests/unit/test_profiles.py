@@ -52,7 +52,9 @@ def test_the_wiki_folder_is_public_everything_else_is_private_and_a_private_tag_
         assert not _visibility(rules, "wiki/secret.md", f"---\ntags: [{tag}]\n---\n# S\n"), tag
         assert not _visibility(rules, "wiki/secret.md", f"# S\n#{tag}\n"), tag
     assert not _visibility(rules, "wiki/x.md", "---\npublish: false\n---\n# X\n"), "an explicit veto still wins"
-    assert _visibility(rules, "notes/chosen.md", "---\npublish: true\n---\n# C\n"), "a single page can still opt in explicitly"
+    for outside in ("notes/chosen.md", "raw/paper.md", "SCHEMA.md", "wiki2/x.md"):
+        assert not _visibility(rules, outside, "---\npublish: true\n---\n# C\n"), f"{outside}: nothing outside the folder is public, whatever the frontmatter says"
+    assert not _visibility(rules, "raw/t.md", "# T\n#public #publish\n")
     assert not _visibility(rules, "wiki/x.md", "%% #internal %%\n# X\n"), "a private marker inside a comment still counts"
 
 

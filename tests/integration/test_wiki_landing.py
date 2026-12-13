@@ -90,3 +90,31 @@ def test_a_page_made_private_after_the_fact_disappears_from_the_home_page_at_onc
     (path / "wiki/concepts/beta.md").write_text("---\ntags: [private]\n---\n# Beta concept\n", encoding="utf-8")
     con.registry.get("kb").index.update_files(["wiki/concepts/beta.md"])
     assert "Beta concept" not in con.client().get("/").text
+
+
+def test_the_landing_page_is_rendered_with_the_public_view_and_is_never_stale(con):
+    files = {**FILES, "wiki/index.md": "# Welcome\nSee [p](../notes/mine.md) and [[My private note]] and [h](hidden.md)\n"}
+    path = make_wiki(con, files, STAMPS)
+    page = con.client().get("/").text
+    intro = page.split('class="prose landing"')[1].split("</article>")[0]
+    assert "notes/mine" not in intro and "/n/wiki/hidden" not in intro, "no path or link to a private page"
+    assert intro.count('class="wikilink broken"') == 3, "private targets render as plain text, exactly like a missing one"
+    (path / "wiki/index.md").write_text("# Welcome\nSECOND VERSION\n", encoding="utf-8")
+    con.registry.get("kb").index.update_files(["wiki/index.md"])
+    fresh = con.client().get("/").text.split('class="prose landing"')[1].split("</article>")[0]
+    assert "SECOND VERSION" in fresh and "wikilink" not in fresh, "the edited index replaces the cached render"
+
+
+def test_the_recent_list_is_capped_at_ten(con):
+    files = {"wiki/index.md": "# Welcome\nhi\n", **{f"wiki/p{i:02}.md": f"# Page {i:02}\n" for i in range(14)}}
+    make_wiki(con, files, {f"wiki/p{i:02}.md": 1_700_000_000 + i for i in range(14)})
+    recent = con.client().get("/").text.split("최근 업데이트")[1].split("</ul>")[0]
+    assert recent.count("<li>") == 10
+    assert "Page 13" in recent and "Page 04" in recent and "Page 03" not in recent, "the ten newest"
+
+
+def test_a_vault_with_another_folder_shows_that_folders_index(con):
+    files = {"지식/위키/index.md": "# 환영\nCUSTOM FOLDER INTRO\n", "wiki/index.md": "# Wrong\nDEFAULT FOLDER INTRO\n"}
+    make_wiki(con, files, wiki_dir="지식/위키")
+    page = con.client().get("/").text
+    assert "CUSTOM FOLDER INTRO" in page and "DEFAULT FOLDER INTRO" not in page

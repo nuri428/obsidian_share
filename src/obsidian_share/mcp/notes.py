@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from obsidian_share.vault.index import MAX_NOTE_BYTES
-from obsidian_share.vault.links import MD_LINK, candidates, parse_target, relative_href
+from obsidian_share.vault.links import MD_LINK, REF_DEF, candidates, parse_target, relative_href
 from obsidian_share.vault.parser import heading_title
 from obsidian_share.vault.paths import PathError, resolve_in_vault
 from obsidian_share.vault.walk import read_regular_file
@@ -169,6 +169,79 @@ def append_text(text: str, addition: str, heading: str | None = None, *, list_he
 
 
 # ---- standard markdown links ----------------------------------------------------------------------
+_BACKTICKS = re.compile(r"`+")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_BLANK_LINE = re.compile(r"\n[ \t]*\n")
+_RUN_LOOKAHEAD = 40  # code spans are looked for among the next few backtick runs only: keeps this linear
+
+
+def mask_code(text: str) -> str:
+    """``text`` with fenced blocks and code spans blanked out (same length, NUL), following CommonMark: a
+    fence closes with the same character, at least as long, on a line of its own (an unclosed one runs to
+    the end); a code span is a backtick run closed by a run of EXACTLY the same length in the same
+    paragraph. A link whose TEXT contains a code span is still a link, so only the code is blanked."""
+    chars = list(text)
+    offset, fence = 0, None
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if fence is None:
+            opened = _FENCE_OPEN.match(body)
+            if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+                fence = (opened.group(1)[0], len(opened.group(1)))
+                masked = True
+            else:
+                masked = False
+        else:
+            closer = body.strip()
+            masked = True
+            if closer and len(closer) >= fence[1] and set(closer) == {fence[0]} and body.lstrip(" ").startswith(fence[0]) and len(body) - len(body.lstrip(" ")) <= 3:
+                fence = None
+        if masked:
+            for i in range(offset, offset + len(body)):
+                chars[i] = "\x00"
+        offset += len(line)
+    flat = "".join(chars)
+    runs = [(m.start(), m.end()) for m in _BACKTICKS.finditer(flat)]
+    k = 0
+    while k < len(runs):
+        start, end = runs[k]
+        length = end - start
+        for j in range(k + 1, min(k + 1 + _RUN_LOOKAHEAD, len(runs))):
+            if _BLANK_LINE.search(flat, end, runs[j][0]):
+                break
+            if runs[j][1] - runs[j][0] == length:
+                for i in range(start, runs[j][1]):
+                    if chars[i] != "\n":
+                        chars[i] = "\x00"
+                k = j
+                break
+        k += 1
+    return "".join(chars)
+
+
+def _written_destination(href: str, raw: str) -> str:
+    """``href`` (a decoded vault path) spelled the way the author spelled ``raw`` (bracketed or not,
+    percent-encoded or not), keeping ``?query`` and ``#fragment``; characters that would change what the
+    link means (``% ? # < >``, and space and parentheses when not bracketed) are always escaped."""
+    text = raw.strip()
+    bracketed = text.startswith("<") and text.endswith(">")
+    inner = text[1:-1] if bracketed else text
+    base, _, fragment = inner.partition("#")
+    _, has_query, query = base.partition("?")
+    path_part = base.split("?", 1)[0]
+    if "%" in path_part:
+        written = quote(href, safe="/")
+    else:
+        written = href.replace("%", "%25").replace("?", "%3F").replace("#", "%23").replace("<", "%3C").replace(">", "%3E")
+        if not bracketed:
+            written = written.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    if has_query:
+        written += f"?{query}"
+    if "#" in inner:
+        written += f"#{fragment}"
+    return f"<{written}>" if bracketed else written
+
+
 def rewrite_markdown_links(
     text: str,
     *,
@@ -177,48 +250,47 @@ def rewrite_markdown_links(
     moved: Mapping[str, str],
     exists: Callable[[str], str | None],
 ) -> str:
-    """Keep ``[text](path.md)`` links and ``![alt](pic.png)`` images pointing at the same files after a move.
+    """Keep ``[text](path.md)`` links, ``![alt](pic.png)`` images and ``[label]: path.md`` reference
+    definitions pointing at the same files after a move.
 
     ``old_path``/``new_path`` is where the note holding the links lived and now lives (equal for a note that
     merely LINKS to the moved one); ``moved`` maps old to new vault paths of the files being moved;
     ``exists`` returns the stored spelling of an existing note or attachment, else None. Only links that
-    resolved before are touched. Links inside code are left alone.
+    resolved before are touched. Code is left alone. Edits are made by position on the original text, so
+    nothing else in the note changes.
     """
-    if "](" not in text:
+    if "](" not in text and "]:" not in text:
         return text
+    masked = mask_code(text)
+    edits: list[tuple[int, int, str]] = []
 
-    def replace(match: re.Match[str]) -> str:
-        target = parse_target(match.group(3))
-        if target is None or (match.group(1) != "!" and not target.path.lower().endswith(".md")):
-            return match.group(0)
+    def retarget(start: int, end: int, *, only_notes: bool) -> None:
+        raw = text[start:end]
+        target = parse_target(raw)
+        if target is None or (only_notes and not target.path.lower().endswith(".md")):
+            return
         resolved = next((found for c in candidates(old_path, target) if (found := exists(c))), None)
         if resolved is None:
-            return match.group(0)
+            return
         final = moved.get(resolved, resolved)
         if final == resolved and new_path == old_path:
-            return match.group(0)
+            return
         href = "/" + final if target.rooted else relative_href(new_path, final)
         if href == target.path:
-            return match.group(0)
-        raw = match.group(3).strip()
-        bracketed = raw.startswith("<") and raw.endswith(">")
-        inner = raw[1:-1] if bracketed else raw
-        fragment = inner.partition("#")[2]
-        if "%" in inner:
-            written = quote(href, safe="/")
-        elif bracketed:
-            written = href
-        else:
-            written = href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-        written += f"#{fragment}" if fragment else ""
-        if bracketed:
-            written = f"<{written}>"
-        start = match.start(3) - match.start(0)
-        end = match.end(3) - match.start(0)
-        return match.group(0)[:start] + written + match.group(0)[end:]
+            return
+        edits.append((start, end, _written_destination(href, raw)))
 
-    parts = _CODE.split(text)
-    return "".join(part if index % 2 else MD_LINK.sub(replace, part) for index, part in enumerate(parts))
+    def scan(lo: int, hi: int) -> None:
+        for match in MD_LINK.finditer(masked, lo, hi):
+            retarget(match.start(3), match.end(3), only_notes=match.group(1) != "!")
+            scan(match.start(2), match.end(2))  # an image inside the link text
+
+    scan(0, len(text))
+    for match in REF_DEF.finditer(masked):
+        retarget(match.start(1), match.end(1), only_notes=False)
+    for start, end, written in sorted(edits, reverse=True):
+        text = text[:start] + written + text[end:]
+    return text
 
 
 # ---- links ----------------------------------------------------------------------------------------

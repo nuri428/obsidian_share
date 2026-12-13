@@ -8,6 +8,7 @@ from obsidian_share.core.crypto import SecretBox, SecretBoxError
 from obsidian_share.db.models import Vault
 from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.vault.config import VaultConfig
+from obsidian_share.vault.profiles import profile_for
 from obsidian_share.vault.visibility import PublishRules
 
 CREDENTIAL_UNREADABLE = "저장된 접근 토큰을 복호화할 수 없습니다 (SECRET_KEY가 바뀌었을 수 있습니다). 토큰을 다시 입력하세요"
@@ -21,6 +22,7 @@ def rules_of(row: Vault) -> PublishRules:
         private_tags=tuple(row.private_tags),
         include_globs=tuple(row.include_globs),
         exclude_globs=tuple(row.exclude_globs),
+        scope=profile_for(row.kind).folder_scope(row.wiki_dir),
     )
 
 

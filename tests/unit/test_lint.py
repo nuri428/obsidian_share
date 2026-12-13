@@ -35,7 +35,7 @@ def snapshot(tmp_path: Path):
 
 def wiki_lint(snapshot, **kw):
     return lint_vault(
-        snapshot, scope=LLM_WIKI.lint_scope("wiki"), special=LLM_WIKI.special_pages("wiki"),
+        snapshot, scope=LLM_WIKI.folder_scope("wiki"), special=LLM_WIKI.special_pages("wiki"),
         requires_sources=LLM_WIKI.requires_sources, scope_is_public=True, limit=kw.pop("limit", 50), **kw,
     )
 
@@ -64,10 +64,14 @@ def test_the_index_and_the_log_are_never_reported_as_orphans_or_for_missing_sour
     assert "wiki/index.md" not in report["missing_sources"] and "wiki/log.md" not in report["missing_sources"]
 
 
-def test_a_page_linked_only_from_a_private_note_is_still_linked_not_an_orphan(snapshot, tmp_path):
+def test_a_page_linked_only_from_a_private_note_is_an_orphan_on_the_website_but_not_in_a_plain_vault(snapshot, tmp_path):
     (tmp_path / "notes" / "ref.md").write_text("[o](../wiki/orphan.md)\n", encoding="utf-8")
     index = VaultIndex.build(tmp_path, LLM_WIKI.default_rules())
-    assert "wiki/orphan.md" not in wiki_lint(index.snapshot())["orphans"]
+    assert "wiki/orphan.md" in wiki_lint(index.snapshot())["orphans"], "no visitor can reach it"
+    plain = lint_vault(
+        index.snapshot(), scope="", special=frozenset(), requires_sources=False, scope_is_public=False, limit=50,
+    )
+    assert "wiki/orphan.md" not in plain["orphans"], "in an Obsidian vault any note linking to it counts"
 
 
 def test_a_custom_private_tag_is_what_hides_a_page(tmp_path):
@@ -97,7 +101,7 @@ def test_limits_truncate_each_list_but_counts_stay_exact(tmp_path):
 
 def test_an_obsidian_vault_gets_the_generic_checks_over_the_whole_vault(snapshot):
     report = lint_vault(
-        snapshot, scope=OBSIDIAN.lint_scope("wiki"), special=OBSIDIAN.special_pages("wiki"),
+        snapshot, scope=OBSIDIAN.folder_scope("wiki"), special=OBSIDIAN.special_pages("wiki"),
         requires_sources=OBSIDIAN.requires_sources, scope_is_public=False, limit=50,
     )
     assert report["scope"] == "" and report["checks"] == ["orphans", "broken_links", "public_links_to_private", "duplicate_titles"]
@@ -108,3 +112,22 @@ def test_an_obsidian_vault_gets_the_generic_checks_over_the_whole_vault(snapshot
 def test_an_empty_vault_is_clean(tmp_path):
     report = lint_vault(VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot(), scope="wiki/", special=frozenset(), requires_sources=True, scope_is_public=True, limit=50)
     assert all(report["counts"][k] == 0 for k in report["counts"]) and report["truncated"] is False
+
+
+def test_lint_agrees_with_the_website_about_which_page_a_link_means_and_who_links_where(tmp_path):
+    files = {
+        "wiki/index.md": "# I\n[[Foo]] [x](x.md)\n",
+        "wiki/x/Foo.md": "---\nsources: [a]\n---\n# Foo public\n",
+        "wiki/fromraw.md": "---\nsources: [a]\n---\n# Linked only from a private source\n",
+        "Foo.md": "---\ntags: [private]\n---\n# Foo private namesake\n",
+        "raw/r.md": "[w](../wiki/fromraw.md)\n",
+        "wiki/x.md": "---\nsources: [a]\n---\n# X\n",
+    }
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    report = wiki_lint(VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot())
+    assert report["public_links_to_private"] == [], "[[Foo]] resolves to the PUBLIC namesake on the site: nothing is dead"
+    assert "wiki/x/Foo.md" not in report["orphans"], "it is linked from the public index"
+    assert "wiki/fromraw.md" in report["orphans"], "linked only from a private note: unreachable on the website"

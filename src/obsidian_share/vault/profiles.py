@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from obsidian_share.vault.paths import is_blocked_segment
 from obsidian_share.vault.visibility import PublishRules
 
-KINDS = ("obsidian", "llm_wiki")
+RESERVED_TOP_LEVEL = frozenset({"raw"})  # the scaffold's private source folder
 DEFAULT_WIKI_DIR = "wiki"
 DEFAULT_PRIVATE_TAGS = ("private",)
 MAX_WIKI_DIR = 100
@@ -38,6 +38,8 @@ def validate_wiki_dir(raw: str) -> str:
     parts = text.split("/")
     if any(part in ("", ".", "..") or part.startswith(".") or is_blocked_segment(part) for part in parts):
         raise ProfileError("위키 폴더에 '..', 숨김 폴더(.으로 시작), .git/.obsidian은 쓸 수 없습니다")
+    if parts[0].lower() in RESERVED_TOP_LEVEL or text.lower() == "schema.md":
+        raise ProfileError("위키 폴더는 'raw'(원본 자료, 비공개)나 SCHEMA.md와 같은 이름일 수 없습니다")
     return "/".join(parts)
 
 
@@ -48,8 +50,8 @@ class VaultProfile:
     description: str
     requires_sources: bool = False  # lint flags pages without a `sources` frontmatter entry
 
-    def lint_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
-        """The vault-path prefix the generic wiki checks cover ("" = the whole vault)."""
+    def folder_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
+        """The vault-path prefix this kind publishes and lints ("" = the whole vault, no confinement)."""
         return ""
 
     def special_pages(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> frozenset[str]:
@@ -73,12 +75,13 @@ class LlmWikiProfile(VaultProfile):
             include_globs=(f"{wiki_dir}/**",),
             public_tags=(),  # being inside the wiki folder is what publishes; a stray #public elsewhere must not
             private_tags=tuple(private_tags),
+            scope=self.folder_scope(wiki_dir),  # nothing outside the folder is public, not even `publish: true`
         )
 
     def landing_path(self, *, wiki_dir: str = DEFAULT_WIKI_DIR) -> str | None:
         return f"{wiki_dir}/index.md"
 
-    def lint_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
+    def folder_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
         return f"{wiki_dir}/"
 
     def special_pages(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> frozenset[str]:
@@ -171,6 +174,7 @@ LLM_WIKI = LlmWikiProfile(
     description="에이전트가 쓰고 가꾸는 위키. 기본 비공개이고 위키 폴더만 공개하며, 비공개 태그가 붙은 페이지는 그 안에서도 비공개입니다.",
 )
 PROFILES = {profile.kind: profile for profile in (OBSIDIAN, LLM_WIKI)}
+KINDS = tuple(PROFILES)  # one list of kinds: adding a profile adds the kind
 
 
 def profile_for(kind: str) -> VaultProfile:

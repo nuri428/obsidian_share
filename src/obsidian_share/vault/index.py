@@ -29,7 +29,7 @@ from typing import Any
 from obsidian_share.vault.links import Target, candidates
 from obsidian_share.vault.parser import ParsedNote, WikiLink, parse_note
 from obsidian_share.vault.paths import PathError, ensure_note_path
-from obsidian_share.vault.snippet import make_snippet
+from obsidian_share.vault.snippet import make_snippet, public_text
 from obsidian_share.vault.visibility import PublishRules, Visibility, evaluate, glob_match
 from obsidian_share.vault.walk import SafeRead, iter_vault_files, read_regular_file
 
@@ -316,7 +316,7 @@ class IndexSnapshot:
                         asset = (
                             self.resolve_relative_asset(rec.path, link.target) if link.relative else self.resolve_asset(link.target)
                         )
-                    if asset and not any(glob_match(p, asset) for p in self.rules.exclude_globs):
+                    if asset and asset.startswith(self.rules.scope) and not any(glob_match(p, asset) for p in self.rules.exclude_globs):
                         found.add(asset)
             return frozenset(found)
 
@@ -421,6 +421,9 @@ class IndexSnapshot:
         folder_prefix = folder.strip("/") + "/" if folder else None
         wanted_tag = tag.lstrip("#").lower() if tag else None
         hits: list[tuple[int, NoteRecord]] = []
+        # a PUBLIC search must not match, or quote, what the page renders away (link destinations):
+        # that is how the path of a private note would leak
+        bodies = self._public_bodies() if public_only else None
         for rec in self.records(public_only=public_only):
             if folder_prefix and not rec.path.startswith(folder_prefix):
                 continue
@@ -428,7 +431,7 @@ class IndexSnapshot:
                 continue
             if wanted_tag and wanted_tag not in {t.lower() for t in rec.parsed.tags}:
                 continue
-            score = self._score(rec, needle)
+            score = self._score(rec, needle, bodies[rec.path] if bodies else None)
             if score:
                 hits.append((score, rec))
         hits.sort(key=lambda item: (-item[0], item[1].path))
@@ -437,14 +440,17 @@ class IndexSnapshot:
                 "path": rec.path,
                 "title": rec.title,
                 "score": score,
-                "snippet": make_snippet(rec.parsed.body, needle),
+                "snippet": make_snippet(bodies[rec.path] if bodies else rec.parsed.body, needle),
                 "public": rec.visibility.public,
             }
             for score, rec in hits[:limit]
         ], len(hits)
 
+    def _public_bodies(self) -> dict[str, str]:
+        return self._cached("public-bodies", lambda: {r.path: public_text(r.parsed.body) for r in self.records(public_only=True)})
+
     @staticmethod
-    def _score(rec: NoteRecord, needle: str) -> int:
+    def _score(rec: NoteRecord, needle: str, body: str | None = None) -> int:
         score = 0
         if needle in rec.title.lower():
             score += 10
@@ -452,7 +458,7 @@ class IndexSnapshot:
             score += 5
         if any(needle in t.lower() for t in rec.parsed.tags):
             score += 3
-        if needle in rec.parsed.body.lower():
+        if needle in (rec.parsed.body if body is None else body).lower():
             score += 1
         return score
 

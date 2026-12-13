@@ -6,6 +6,7 @@ never disagree about what a note contains.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -14,6 +15,7 @@ from typing import Any
 import yaml
 
 from obsidian_share.vault.links import MD_LINK, parse_target
+from obsidian_share.vault.mdextract import RawLink, extract_markdown_links
 
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -253,7 +255,27 @@ def _strip_comments(text: str) -> tuple[str, str]:
     return "".join(parts), "\n".join(removed)
 
 
-def _extract_links(body: str) -> tuple[WikiLink, ...]:
+# The Markdown parser is the reference for what is a link, but its inline rules are quadratic on adversarial
+# input ("[[[[..." takes seconds), and indexing runs under the index write lock. Past these sizes the bounded
+# regular expression (linear, covers the common forms) reads the note instead.
+_log = logging.getLogger(__name__)
+MAX_TOKEN_PARSE_CHARS = 300_000
+MAX_TOKEN_PARSE_BRACKETS = 20_000
+
+
+def _raw_markdown_links(body: str) -> list[RawLink]:
+    if len(body) <= MAX_TOKEN_PARSE_CHARS and body.count("[") <= MAX_TOKEN_PARSE_BRACKETS:
+        try:
+            return extract_markdown_links(body)
+        except Exception:  # noqa: BLE001 - a parser failure must never stop a note from being indexed
+            _log.warning("markdown link extraction failed; reading the note with the regex fallback", exc_info=True)
+    return [
+        RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")
+        for m in MD_LINK.finditer(_strip_code(body))
+    ]
+
+
+def _extract_links(scannable: str, body: str) -> tuple[WikiLink, ...]:
     links = [
         WikiLink(
             target=m.group(2).strip(),
@@ -261,18 +283,15 @@ def _extract_links(body: str) -> tuple[WikiLink, ...]:
             heading=(m.group(3) or "").strip() or None,
             embed=m.group(1) == "!",
         )
-        for m in _WIKILINK.finditer(body)
+        for m in _WIKILINK.finditer(scannable)
     ]
-    for m in MD_LINK.finditer(body):
-        target = parse_target(m.group(3))
+    for raw in _raw_markdown_links(body):
+        target = parse_target(raw.href)
         if target is None:
             continue
-        image = m.group(1) == "!"
-        if not image and not target.path.lower().endswith(".md"):
+        if not raw.image and not target.path.lower().endswith(".md"):
             continue  # a link to a PDF, a zip...: not a note
-        links.append(
-            WikiLink(target=target.path, alias=m.group(2).strip() or None, heading=target.fragment, embed=image, relative=True)
-        )
+        links.append(WikiLink(target=target.path, alias=raw.text or None, heading=target.fragment, embed=raw.image, relative=True))
     return tuple(links)
 
 
@@ -310,7 +329,7 @@ def parse_note(text: str) -> ParsedNote:
         body=body,
         bad_frontmatter=not ok,
         comment_tags=frozenset(comment_only),
-        links=_extract_links(scannable),
+        links=_extract_links(scannable, body),
         tags=tags,
         aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),
     )

@@ -27,6 +27,10 @@ class PublishRules:
     private_tags: tuple[str, ...] = ("private", "draft")
     include_globs: tuple[str, ...] = ()
     exclude_globs: tuple[str, ...] = (".obsidian/**", "templates/**")
+    # A vault-path prefix ("wiki/") that CONFINES publication: nothing outside it is ever public, whatever
+    # its frontmatter or tags say. Not stored in the rules table: it follows from the vault kind and folder
+    # (see db.mapping.rules_of), so editing the rules cannot widen it.
+    scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,8 @@ def evaluate(path: str, note: ParsedNote, rules: PublishRules) -> Visibility:
         return Visibility(False, f"private tag #{tag}")
     if pattern := _any_glob(rules.exclude_globs, path):
         return Visibility(False, f"excluded by glob {pattern}")
+    if rules.scope and not path.startswith(rules.scope):
+        return Visibility(False, f"outside the published folder {rules.scope} (kept private)")
     if True in flags:
         return Visibility(True, "frontmatter publish: true")
     if tag := _matching_tag(note.tags, rules.public_tags):

@@ -11,19 +11,22 @@ Read `SCHEMA.md` at the vault root first: it is the owner's contract for this wi
 
 ## Publishing: the part to be careful about
 Everything inside the wiki folder (default `wiki/`) is **public on the website**, except pages that carry one
-of the vault's private tags (default `private`; `obsidian_vault_status` / `SCHEMA.md` name the configured ones).
-Folders outside the wiki folder (`raw/`, `SCHEMA.md`, notes) are private.
+of the vault's private tags. `obsidian_vault_status` returns `publication: {public_folder, private_tags}`:
+read it first, it is the authority for this vault. Everything outside the wiki folder (`raw/`, `SCHEMA.md`,
+notes) is private, whatever its frontmatter says.
 - Creating or changing a page under the wiki folder therefore publishes it, so the server asks for
   `confirm_public=true`. Pass it **deliberately**, only for content meant to be public. Never use it to get
   past the error without checking the content.
-- Put a private tag in `tags:` (or `#private` in the text) for anything that must stay hidden inside the wiki
-  folder. Do not copy private material into public pages, and do not link public pages to private ones: the
-  link is dead on the website. `obsidian_lint` reports both.
+- Put one of the vault's private tags (from `publication.private_tags`) in `tags:` or in the text for anything
+  that must stay hidden inside the wiki folder. Never copy private material into a public page: lint cannot
+  detect that, you must check. Do not link public pages to private ones: the link is dead on the website, and
+  `obsidian_lint` reports it as `public_links_to_private`.
 
 ## Operations
 1. **Ingest** a source: read it (`obsidian_read_note`), write or update the pages it affects, link them with
    standard Markdown links (`[Title](relative/path.md)`), and list the origin in frontmatter
-   `sources: [raw/file.md]`. Then add a line to `wiki/log.md` (`obsidian_append_to_note`) and refresh `wiki/index.md`.
+   `sources: [raw/file.md]`. Then add a line to the wiki folder's `log.md` (`obsidian_append_to_note`) and refresh
+   its `index.md`.
 2. **Query**: `obsidian_search_notes` / `obsidian_list_notes`, read the pages, answer with links to them. If the
    answer is worth keeping, file it as a new page.
 3. **Lint** regularly: `obsidian_lint` reports orphans, broken links, pages without `sources`, pages hidden by

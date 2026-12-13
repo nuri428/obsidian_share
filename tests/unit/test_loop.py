@@ -133,3 +133,38 @@ async def test_kick_and_notify_before_run_are_safe():
 def test_max_backoff_validated(bad):
     with pytest.raises(ValueError):
         SyncLoop(FakeWorker(), SyncSettings(), max_backoff=bad)
+
+
+async def test_idle_means_nothing_running_and_no_kick_waiting():
+    import threading
+
+    gate = threading.Event()
+
+    class SlowWorker(FakeWorker):
+        def sync_once(self) -> SyncReport:
+            gate.wait(timeout=5)
+            return super().sync_once()
+
+    loop = SyncLoop(SlowWorker(), SyncSettings(pull_interval=3600))
+    assert loop.idle, "nothing has started yet"
+    task = asyncio.create_task(loop.run())
+    for _ in range(100):
+        if loop.cycles_started == 1:
+            break
+        await asyncio.sleep(0.01)
+    assert loop.cycles_started == 1 and loop.cycles_finished == 0 and not loop.idle, "mid-cycle is not idle"
+    gate.set()
+    for _ in range(100):
+        if loop.idle:
+            break
+        await asyncio.sleep(0.01)
+    assert loop.idle and loop.cycles_finished == 1
+    loop.kick()
+    assert not loop.idle, "a kick that has not run yet counts as work waiting, even before the loop wakes up"
+    for _ in range(100):
+        if loop.idle and loop.cycles_finished == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert loop.idle and loop.cycles_finished == 2
+    await loop.stop()
+    await asyncio.wait_for(task, timeout=5)

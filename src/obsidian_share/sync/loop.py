@@ -49,8 +49,15 @@ class SyncLoop:
         self._wake: asyncio.Event | None = None
         self._stopping = False
         self._kicked = False
+        self.cycles_started = 0  # sync cycles begun / ended: lets a caller (and the tests) tell "idle" from "mid-cycle"
+        self.cycles_finished = 0
         self._push_due: float | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def idle(self) -> bool:
+        """No sync is running and none is waiting to start (a kick not yet picked up counts as waiting)."""
+        return not self._kicked and self.cycles_started == self.cycles_finished
 
     # ---- thread-safe controls -------------------------------------------------------
     def _signal(self) -> None:
@@ -102,7 +109,11 @@ class SyncLoop:
                 continue  # woken only to recompute the timeout
             self._kicked = False
             self._push_due = None
-            failed = await self._sync()
+            self.cycles_started += 1
+            try:
+                failed = await self._sync()
+            finally:
+                self.cycles_finished += 1
             self.consecutive_failures = self.consecutive_failures + 1 if failed else 0
             next_pull = time.monotonic() + self._next_pull_delay()
 

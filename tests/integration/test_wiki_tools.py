@@ -127,3 +127,111 @@ def test_an_obsidian_vault_is_linted_over_the_whole_vault_without_the_wiki_check
         out = harness.ok(harness.token(scopes=("read",)), "obsidian_lint")
         assert out["kind"] == "obsidian" and out["scope"] == "" and "missing_sources" not in out and "hidden_by_rules" not in out
         assert {"path": "wiki/a.md", "target": "missing.md"} in out["broken_links"]
+
+
+# --- awkward history ---------------------------------------------------------------------------------------------------------
+def commit_files(h: Harness, files: dict[str, bytes], message: str) -> None:
+    for rel, data in files.items():
+        path = h.work / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        h.git("add", rel)
+    h.runner.run(h.work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message, "--no-verify")
+
+
+def test_file_names_with_quotes_tabs_and_backslashes_are_reported_verbatim(h):
+    t = h.token(scopes=("read",))
+    names = ['wiki/say "hi".md', "wiki/tab\there.md", "wiki/back\\slash.md", "wiki/üñí.md"]
+    commit_files(h, {name: b"# x\n" for name in names}, "awkward")
+    change = h.ok(t, "obsidian_recent_changes", limit=1)["changes"][0]
+    assert sorted(f["path"] for f in change["files"]) == sorted(names) and change["files_total"] == 4
+    for name in (n for n in names if "\t" not in n and "\\" not in n):  # the tools themselves reject tabs and read "\\" as a separator
+        assert h.ok(t, "obsidian_note_history", path=name)["history"][0]["path"] == name, name
+
+
+def test_a_commit_message_cannot_forge_history_records(h):
+    t = h.token(scopes=("read",))
+    forged = "real\x1e" + "f" * 40 + "\x1fMallory\x1f1999-01-01T00:00:00+00:00\x1ffake"
+    commit_files(h, {"wiki/forged.md": b"# F\n"}, forged)
+    changes = h.ok(t, "obsidian_recent_changes", limit=3)["changes"]
+    assert [(f["status"], f["path"]) for f in changes[0]["files"]] == [("A", "wiki/forged.md")], "the real commit keeps its own files"
+    assert changes[0]["author"] == "t" and all(c["author"] != "Mallory" for c in changes)
+    assert changes[0]["message"].startswith("real")
+
+
+def test_many_commits_without_notes_do_not_hide_an_older_note_commit(h):
+    t = h.token(scopes=("read",))
+    for i in range(12):
+        commit_files(h, {f"wiki/img{i}.png": bytes([i])}, f"image {i}")
+    out = h.ok(t, "obsidian_recent_changes", limit=1)
+    assert [c["message"] for c in out["changes"]] == ["seed"], "the note commit is found behind the image-only ones"
+    assert out["complete"] is True
+
+
+# --- the write guard of a wiki, status, caps --------------------------------------------------------------------------------
+def test_writing_under_the_wiki_folder_needs_confirm_public_but_other_folders_and_private_pages_do_not(h):
+    t = h.token()
+    refusal = h.fail(t, "obsidian_create_note", path="wiki/p.md", content="# P\n")
+    assert "PUBLISH" in refusal and "confirm_public=true" in refusal and "#private" in refusal
+    assert not (h.work / "wiki/p.md").exists(), "refused: nothing was written"
+    h.ok(t, "obsidian_create_note", path="notes/q.md", content="# Q\n")
+    h.ok(t, "obsidian_create_note", path="wiki/hid.md", content="---\ntags: [internal]\n---\n# Hidden\n")
+    assert "PUBLISH" in h.fail(t, "obsidian_move_note", src="notes/q.md", dst="wiki/q.md", confirm_public=False)
+    assert h.ok(t, "obsidian_move_note", src="notes/q.md", dst="wiki/q.md", confirm_public=True)["moved_from"] == "notes/q.md"
+
+
+def test_recent_changes_marks_a_page_hidden_by_a_private_tag_as_not_public(h):
+    t = h.token()
+    h.ok(t, "obsidian_create_note", path="wiki/hid.md", content="---\ntags: [internal]\n---\n# Hidden\n")
+    h.ok(t, "obsidian_create_note", path="wiki/shown.md", content="# Shown\n", confirm_public=True)
+    files = {f["path"]: f["public"] for c in h.ok(t, "obsidian_recent_changes", limit=2)["changes"] for f in c["files"]}
+    assert files == {"wiki/hid.md": False, "wiki/shown.md": True}
+
+
+def test_a_huge_commit_lists_only_the_first_files_but_reports_the_true_total(h):
+    t = h.token(scopes=("read",))
+    commit_files(h, {f"wiki/bulk{i:03}.md": b"# b\n" for i in range(55)}, "bulk import")
+    change = h.ok(t, "obsidian_recent_changes", limit=1)["changes"][0]
+    assert len(change["files"]) == 50 and change["files_total"] == 55
+
+
+def test_the_limit_of_every_list_is_honoured_by_lint(h):
+    t = h.token()
+    h.ok(t, "obsidian_create_note", path="wiki/links.md", content="---\ntags: [internal]\n---\n# L\n[a](gone1.md) [b](gone2.md) [c](gone3.md)\n")
+    out = h.ok(t, "obsidian_lint", limit=2)
+    assert len(out["broken_links"]) == 2 and out["counts"]["broken_links"] == 4 and out["truncated"] is True
+    assert h.ok(t, "obsidian_lint", limit=10)["truncated"] is False
+
+
+def test_vault_status_tells_an_agent_where_and_what_the_website_publishes(h):
+    status = h.ok(h.token(scopes=("read",)), "obsidian_vault_status")
+    assert (status["kind"], status["wiki_dir"]) == ("llm_wiki", "wiki")
+    assert status["publication"] == {"public_folder": "wiki", "private_tags": ["private", "internal"], "public_tags": []}
+    vaults = h.ok(h.token(scopes=("read",), name="r2"), "obsidian_list_vaults")["vaults"]
+    assert (vaults[0]["kind"], vaults[0]["wiki_dir"]) == ("llm_wiki", "wiki")
+
+
+def test_a_custom_wiki_folder_drives_lint_status_and_the_write_guard(tmp_path):
+    seed = {"kb/wiki/index.md": "# Index\n[a](a.md)\n", "kb/wiki/a.md": "---\nsources: [x]\n---\n# A\n", "wiki/elsewhere.md": "# E\n", "raw/x.md": "# raw\n"}
+    harness = Harness(tmp_path, seed=seed, vault_form={"kind": "llm_wiki", "wiki_dir": "kb/wiki", "private_tags": "private"})
+    with harness.client:
+        t = harness.token()
+        assert harness.ok(t, "obsidian_vault_status")["publication"]["public_folder"] == "kb/wiki"
+        lint = harness.ok(t, "obsidian_lint")
+        assert lint["scope"] == "kb/wiki/" and lint["missing_sources"] == [] and lint["orphans"] == []
+        assert "PUBLISH" in harness.fail(t, "obsidian_create_note", path="kb/wiki/new.md", content="# N\n")
+        harness.ok(t, "obsidian_create_note", path="wiki/plain.md", content="# P\n")  # the DEFAULT folder is just a folder here
+        assert harness.con.client().get("/n/kb/wiki/a").status_code == 200
+        assert harness.con.client().get("/n/wiki/elsewhere").status_code == 404
+
+
+def test_a_search_that_gives_up_says_so_instead_of_pretending_there_was_nothing(h, monkeypatch):
+    from obsidian_share.sync.repo import GitRepo
+
+    t = h.token(scopes=("read",))
+    for i in range(12):
+        commit_files(h, {f"wiki/img{i}.png": bytes([i])}, f"image {i}")
+    monkeypatch.setattr(GitRepo, "MAX_SCANNED_COMMITS", 5)
+    monkeypatch.setattr(GitRepo, "_LOG_PAGE", 2)
+    out = h.ok(t, "obsidian_recent_changes", limit=1)
+    assert out["changes"] == [] and out["complete"] is False, "the note commit is older than the scan cap: not 'no changes'"

@@ -26,6 +26,22 @@ def wait_for(condition, timeout: float = 10.0) -> bool:
     return condition()
 
 
+async def settle(runtime, timeout: float = 25.0) -> None:
+    """Wait until the vault's sync loop is idle: nothing running and no kick waiting to run. A negative
+    check ("the watcher is off, so the file is NOT indexed") is only meaningful after this, otherwise the
+    sync cycle itself, not the watcher, is what would index the file."""
+    loop = runtime.loop
+    assert loop is not None
+    stable = 0
+
+    def quiet() -> bool:
+        nonlocal stable
+        stable = stable + 1 if loop.idle else 0
+        return stable >= 3  # idle on three consecutive polls: not just between two cycles
+
+    assert await asyncio.to_thread(wait_for, quiet, timeout), "the sync loop never became idle"
+
+
 async def wait_until_watching(runtime, path: Path, timeout: float = 25.0) -> None:
     """Probe until the OS watcher really delivers an event (a fixed sleep races with how long it takes to arm
     under load); the probes are removed again so the test sees a clean vault."""
@@ -58,7 +74,7 @@ async def started(registry: VaultRegistry, tmp_path: Path, runner, origin, **syn
     await registry.start()
     # the sync loop runs one cycle right after start: let it finish, or IT (not the watcher, or its absence)
     # would be what picks up the file the test writes next
-    assert await asyncio.to_thread(wait_for, lambda: runtime.worker.status().last_sync_at is not None, 20.0), "the first sync never finished"
+    await settle(runtime)
     if sync.get("watch_external"):
         await wait_until_watching(runtime, path)
     return runtime, path
@@ -106,12 +122,12 @@ async def test_toggling_it_in_the_console_takes_effect_on_the_running_vault(regi
     await wait_until_watching(runtime, path)
     (path / "now-watched.md").write_text(PUBLIC, encoding="utf-8")
     assert await asyncio.to_thread(wait_for, lambda: runtime.index.snapshot().get("now-watched.md") is not None)
-    synced_before = runtime.worker.status().last_sync_at
+    await settle(runtime)  # a cycle kicked by the previous toggle may still be running
     registry.reconfigure("main", SyncSettings(**SLOW_SYNC, watch_external=False))
     assert runtime.watcher is None
     # changing settings KICKS the sync loop (one immediate cycle): let it finish, or that cycle, not the
     # absence of a watcher, would be what indexes the next file
-    assert await asyncio.to_thread(wait_for, lambda: (runtime.worker.status().last_sync_at or 0) > (synced_before or 0), 20.0)
+    await settle(runtime)
     (path / "no-longer-watched.md").write_text(PUBLIC, encoding="utf-8")
     await asyncio.sleep(1.5)
     assert runtime.index.snapshot().get("no-longer-watched.md") is None

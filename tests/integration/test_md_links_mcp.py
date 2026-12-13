@@ -105,3 +105,22 @@ def test_moving_into_a_different_folder_keeps_root_fallback_links_alive(h):
     assert h.ok(h.token(scopes=("read",), name="r"), "obsidian_read_note", path="wiki/rootish.md")["outlinks"] == ["people/ada.md"]
     h.ok(t, "obsidian_move_note", src="wiki/rootish.md", dst="wiki/a/b/rootish.md")
     assert "[ada](../../../people/ada.md)" in h.read("wiki/a/b/rootish.md").decode()
+
+
+def test_a_link_form_the_rewriter_cannot_edit_is_reported_not_silently_broken(tmp_path):
+    seed = {
+        "wiki/my_note.md": "# Mine\n",
+        "wiki/escaped.md": "see [it](my\\_note.md) and [plain](my_note.md)\n",  # backslash escape: a link to the file for the renderer
+        "wiki/refs.md": "[x][r]\n\n[r]: my_note.md\n",
+        "wiki/wrapped.md": "[a long\nlink text](my_note.md)\n",
+        "wiki/coded.md": "[`my_note()`](my_note.md)\n",
+    }
+    harness = Harness(tmp_path, seed=seed)
+    with harness.client:
+        t = harness.token(scopes=("read", "write"))
+        out = harness.ok(t, "obsidian_move_note", src="wiki/my_note.md", dst="wiki/moved/my_note.md", confirm_public=True)
+        assert out["links_updated"] == ["wiki/coded.md", "wiki/escaped.md", "wiki/refs.md", "wiki/wrapped.md"], "reference definitions, wrapped text and code in the text are rewritten"
+        assert "[plain](moved/my_note.md)" in harness.ok(t, "obsidian_read_note", path="wiki/escaped.md")["content"], "its editable link was fixed, only the escaped one remains"
+        assert out["links_not_updated"] == ["wiki/escaped.md"] and "by hand" in out["warning"]
+        assert harness.ok(t, "obsidian_read_note", path="wiki/refs.md")["content"].endswith("[r]: moved/my_note.md\n")
+        assert "[`my_note()`](moved/my_note.md)" in harness.ok(t, "obsidian_read_note", path="wiki/coded.md")["content"]

@@ -18,11 +18,15 @@ import unicodedata
 from dataclasses import dataclass
 from urllib.parse import unquote
 
-# Every quantifier is bounded and no class contains "[" or "(": no input can make this backtrack deeply.
+# Used by ``move_note`` to find the DESTINATION to edit (reading links is the Markdown parser's job, see
+# mdextract). Every quantifier is bounded and the alternatives of each group start with disjoint characters,
+# so no input makes it backtrack deeply. Text may wrap one line and hold one level of brackets (an image).
 MD_LINK = re.compile(
-    r"(!?)\[([^\[\]\n]{0,300})\]\(\s*(<[^<>\n]{1,1000}>|[^\s()<>]{1,1000})"
-    r"(?:\s+(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'))?\s*\)"
+    r"(!?)\[((?:[^\[\]\n]|\n(?![ \t]*\n)|\[[^\[\]\n]{0,200}\]){0,400})\]"
+    r"\(\s*(<[^<>\n]{1,1000}>|(?:[^\s()<>]|\([^\s()<>]{0,200}\)){1,1000})"
+    r"(?:\s+(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|\([^()\n]{0,200}\)))?\s*\)"
 )
+REF_DEF = re.compile(r"(?m)^ {0,3}\[[^\]\n]{1,200}\]:[ \t]*(<[^<>\n]{1,1000}>|[^\s<>]{1,1000})")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 MAX_TARGET = 1000
 

@@ -15,13 +15,20 @@ def context_for(
         record = index.get(path)
         return record.parsed.body if record else None
 
+    def only_public(found: str | None) -> str | None:
+        """A public page may only show an attachment the site would serve; an existing file that is not served
+        must look exactly like a missing one (no <img> that 404s: that would reveal it exists)."""
+        if found is None or not public_only or found in index.public_assets():
+            return found
+        return None
+
     def is_public(path: str) -> bool:
         record = index.get(path)
         return bool(record and record.visibility.public)
 
     return RenderContext(
         resolve_note=lambda target: index.resolve_link(target, public_only=public_only),
-        resolve_asset=index.resolve_asset,
+        resolve_asset=lambda name: only_public(index.resolve_asset(name)),
         is_public=is_public,
         read_note=read_note,
         public_only=public_only,
@@ -29,5 +36,5 @@ def context_for(
         asset_url=lambda path: f"{url_prefix}/assets/{quote(path, safe='/')}",
         max_embed_depth=max_embed_depth,
         resolve_relative_note=lambda source, path: index.resolve_relative(source, path, public_only=public_only),
-        resolve_relative_asset=index.resolve_relative_asset,
+        resolve_relative_asset=lambda source, path: only_public(index.resolve_relative_asset(source, path)),
     )

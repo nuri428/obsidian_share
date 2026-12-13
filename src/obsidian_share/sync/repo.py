@@ -15,6 +15,7 @@ Design rules (from the architecture/security reviews):
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -406,66 +407,83 @@ class GitRepo:
         )
         return self.head()
 
-    _RECORD = "\x1e"
     _FIELD = "\x1f"
     MAX_HISTORY_FILES = 50
+    _LOG_PAGE = 100
+    MAX_SCANNED_COMMITS = 2000
 
-    def recent_changes(self, limit: int, folder: str = "") -> list[dict[str, Any]]:
-        """The latest commits that touched notes (newest first), each with the note files it changed.
-        ``folder`` limits the commits to a vault folder. Read-only; an empty or unborn repository gives []."""
-        args = [
-            "-c", "core.quotepath=off", "log", f"-n{min(limit * 4, 400)}", "--no-merges", "--no-renames", "--name-status",
-            f"--format={self._RECORD}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s",
-        ]
-        if folder:
-            args += ["--", normalize_rel(folder)]
-        try:
-            out = self._git(*args).stdout
-        except GitError:
-            return []  # no commits yet
+    def _has_commits(self) -> bool:
+        return self._git("rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
+
+    def _read_log(self, *args: str) -> list[tuple[list[str], list[tuple[str, str, str | None]]]]:
+        """``git log -z --name-status`` parsed into (header fields, [(status, path, renamed_from)]).
+
+        NUL-separated, so file names with quotes, tabs or unicode arrive verbatim; commits are separated by a
+        random per-call marker, so nothing a commit message contains can forge a record."""
+        marker = f"@@{secrets.token_hex(8)}@@"
+        out = self._git(
+            "-c", "core.quotepath=off", "log", "-z", "--no-merges", "--name-status",
+            f"--format={marker}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s", *args,
+        ).stdout
+        commits: list[tuple[list[str], list[tuple[str, str, str | None]]]] = []
+        for chunk in out.split(marker)[1:]:
+            header, _, rest = chunk.partition("\0")
+            fields = (header.split(self._FIELD, 3) + ["", "", "", ""])[:4]
+            tokens = rest.lstrip("\n").split("\0")
+            entries: list[tuple[str, str, str | None]] = []
+            i = 0
+            while i < len(tokens):
+                status = tokens[i]
+                if not status:
+                    i += 1
+                    continue
+                width = 2 if status[0] in "RC" else 1
+                paths = tokens[i + 1 : i + 1 + width]
+                if len(paths) < width:
+                    break
+                entries.append((status[0], paths[-1], paths[0] if width == 2 else None))
+                i += 1 + width
+            commits.append((fields, entries))
+        return commits
+
+    def recent_changes(self, limit: int, folder: str = "") -> tuple[list[dict[str, Any]], bool]:
+        """The latest commits that touched notes (newest first) with the note files each changed, and whether
+        the search was COMPLETE (``False``: it stopped after ``MAX_SCANNED_COMMITS`` commits without finding
+        ``limit`` note commits). ``folder`` limits the commits to a vault folder. Read-only."""
+        if not self._has_commits():
+            return [], True
+        pathspec = ["--", normalize_rel(folder)] if folder else []
         changes: list[dict[str, Any]] = []
-        for chunk in out.split(self._RECORD)[1:]:
-            header, _, body = chunk.partition("\n")
-            commit, author, date, message = (header.split(self._FIELD) + ["", "", "", ""])[:4]
-            files = []
-            for line in body.splitlines():
-                status, _, path = line.partition("\t")
-                if status and path.lower().endswith(".md") and self._safe(path):
-                    files.append({"status": status[:1], "path": path})
-            if files:
-                shown = files[: self.MAX_HISTORY_FILES]
-                changes.append({
-                    "commit": commit, "author": author, "date": date, "message": message, "files": shown,
-                    "files_total": len(files),
-                })
-            if len(changes) >= limit:
-                break
-        return changes
+        scanned = 0
+        while len(changes) < limit and scanned < self.MAX_SCANNED_COMMITS:
+            page = self._read_log(f"--skip={scanned}", f"-n{self._LOG_PAGE}", "--no-renames", *pathspec)
+            if not page:
+                return changes, True
+            scanned += len(page)
+            for (commit, author, date, message), entries in page:
+                files = [{"status": status, "path": path} for status, path, _old in entries if path.lower().endswith(".md") and self._safe(path)]
+                if files:
+                    changes.append({
+                        "commit": commit, "author": author, "date": date, "message": message,
+                        "files": files[: self.MAX_HISTORY_FILES], "files_total": len(files),
+                    })
+                    if len(changes) >= limit:
+                        return changes, True
+        return changes, len(changes) >= limit
 
     def file_history(self, path: str, limit: int) -> list[dict[str, Any]]:
         """History of one note, following renames, newest first. Works for a note that no longer exists."""
         rel = normalize_rel(path)
-        try:
-            out = self._git(
-                "-c", "core.quotepath=off", "log", f"-n{limit}", "--follow", "--no-merges", "--name-status",
-                f"--format={self._RECORD}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s", "--", rel,
-            ).stdout
-        except GitError:
+        if not self._has_commits():
             return []
         history: list[dict[str, Any]] = []
-        for chunk in out.split(self._RECORD)[1:]:
-            header, _, body = chunk.partition("\n")
-            commit, author, date, message = (header.split(self._FIELD) + ["", "", "", ""])[:4]
+        for (commit, author, date, message), entries in self._read_log(f"-n{limit}", "--follow", "--", rel):
             entry: dict[str, Any] = {"commit": commit, "author": author, "date": date, "message": message, "change": "M", "path": rel}
-            for line in body.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 2 and parts[0]:
-                    entry["change"] = parts[0][:1]
-                    if parts[0][:1] == "R" and len(parts) == 3:
-                        entry["renamed_from"], entry["path"] = parts[1], parts[2]
-                    else:
-                        entry["path"] = parts[-1]
-                    break
+            if entries:
+                status, new_path, old_path = entries[0]
+                entry["change"], entry["path"] = status, new_path
+                if old_path is not None:
+                    entry["renamed_from"] = old_path
             history.append(entry)
         return history
 

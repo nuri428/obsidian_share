@@ -8,8 +8,11 @@ Notes on disk are never deleted by any operation here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, select, update
@@ -94,16 +97,32 @@ class VaultAdmin:
         if runtime.index.snapshot().records():
             return "scaffold_skipped_not_empty"
         files = profile_for(data.kind).scaffold(wiki_dir=data.wiki_dir, private_tags=data.private_tags)
+        # "no notes in the index" is not enough: a file the index skipped (too large, unreadable) or a path
+        # that is not a note must not be overwritten (and then deleted by a failed attempt's rollback)
+        if any(os.path.lexists(runtime.root / rel) for rel in files):
+            return "scaffold_skipped_not_empty"
         written: list[str] = []
+        made_dirs: list[Path] = []
 
         def write() -> None:
-            for rel, text in files.items():
-                atomic_write(runtime.root, rel, text.encode("utf-8"))
+            for rel in files:
+                parent = (runtime.root / rel).parent
+                missing = [d for d in (parent, *parent.parents) if d != runtime.root and not d.exists() and runtime.root in d.parents]
+                atomic_write(runtime.root, rel, files[rel].encode("utf-8"))
+                made_dirs.extend(missing)
                 written.append(rel)
 
         def rollback() -> None:
             for rel in written:
                 resolve_in_vault(runtime.root, rel).unlink(missing_ok=True)
+            if runtime.repo is not None:
+                try:
+                    runtime.repo.unstage(list(files))  # our own `git add`: the index must look as before
+                except Exception:
+                    log.warning("vault %s: could not unstage the starter template", data.slug, exc_info=True)
+            for directory in sorted(set(made_dirs), key=lambda d: len(d.parts), reverse=True):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()  # only the empty folders this attempt created
 
         try:
             await asyncio.to_thread(runtime.commit, list(files), "chore: scaffold LLM wiki", write=write, rollback=rollback)

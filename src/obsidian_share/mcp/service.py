@@ -236,6 +236,11 @@ class NoteService:
         return {
             "slug": status.slug, "name": status.name, "notes": status.notes,
             "kind": runtime.config.kind, "wiki_dir": runtime.config.wiki_dir if runtime.config.kind == "llm_wiki" else None,
+            "publication": {  # what an anonymous visitor can see, so an agent knows where publishing happens
+                "public_folder": runtime.config.rules.scope.rstrip("/") or None,
+                "private_tags": list(runtime.config.rules.private_tags),
+                "public_tags": list(runtime.config.rules.public_tags),
+            },
             "writable": status.read_only_reason is None, "read_only_reason": status.read_only_reason,
             "warnings": list(status.warnings),
             "sync": None if sync is None else {
@@ -255,13 +260,13 @@ class NoteService:
         runtime = self.runtime_for(info, vault, "read")
         repo = self._history_repo(runtime)
         wanted = self._folder(folder)
-        changes = repo.recent_changes(max(1, min(limit, 100)), wanted)
+        changes, complete = repo.recent_changes(max(1, min(limit, 100)), wanted)
         snap = runtime.index.snapshot()
         for change in changes:
             for item in change["files"]:
                 rec = snap.get(item["path"])
                 item["public"] = None if rec is None else rec.visibility.public
-        return {"changes": changes}
+        return {"changes": changes, "complete": complete}
 
     def note_history(self, info: TokenInfo, vault: str | None, path: str, limit: int) -> dict[str, Any]:
         runtime = self.runtime_for(info, vault, "read")
@@ -274,8 +279,8 @@ class NoteService:
         profile = profile_for(runtime.config.kind)
         wiki_dir = runtime.config.wiki_dir
         report = lint_vault(
-            runtime.index.snapshot(), scope=profile.lint_scope(wiki_dir), special=profile.special_pages(wiki_dir),
-            requires_sources=profile.requires_sources, scope_is_public=runtime.config.kind == "llm_wiki",
+            runtime.index.snapshot(), scope=profile.folder_scope(wiki_dir), special=profile.special_pages(wiki_dir),
+            requires_sources=profile.requires_sources, scope_is_public=bool(runtime.config.rules.scope),
             limit=max(1, min(limit, MAX_LIST_LIMIT)),
         )
         return {"kind": runtime.config.kind, **report}
@@ -313,7 +318,8 @@ class NoteService:
             raise NoteWriteError(
                 f"This change would PUBLISH {rel} on the open website ({now_public.reason}). "
                 "Re-send with confirm_public=true if that is intended; otherwise add `publish: false` "
-                "or a private tag such as #private to keep it private."
+                + (f"or the private tag #{rules.private_tags[0]} " if rules.private_tags else "")
+                + "to keep it private."
             )
 
     async def _commit(
@@ -515,12 +521,22 @@ class NoteService:
             rec = snap.get(linker)
             return rec is not None and fix_links(rec.text, old=linker, new=linker) != rec.text
 
-        def plan() -> tuple[list[str], set[str]]:
+        def still_points_at_src(linker: str) -> bool:
+            """After the rewrite, does a standard link in ``linker`` still lead to the old path? That is a link
+            form the rewriter cannot edit (the index knows it, the rewrite does not): report it, never hide it."""
+            rec = snap.get(linker)
+            if rec is None:
+                return False
+            after = parse_note(fix_links(rec.text, old=linker, new=linker))
+            return any(link.relative and snap.resolve_from(linker, link) == src_rel for link in after.links)
+
+        def plan() -> tuple[list[str], set[str], list[str]]:
             edits = [p for p in candidates if would_change(p)]
             # a note with uncommitted work is never rewritten (and never committed) by an agent
-            return edits, runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
+            dirty_now = runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
+            return edits, dirty_now, [p for p in candidates if p not in dirty_now and still_points_at_src(p)]
 
-        edits, dirty = await asyncio.to_thread(plan)  # regex work and a git subprocess: not on the event loop
+        edits, dirty, unfixed = await asyncio.to_thread(plan)  # regex work and a git subprocess: not on the event loop
         linkers = [p for p in edits if p not in dirty]
         journal = _Journal()
         changed: list[str] = []
@@ -564,7 +580,16 @@ class NoteService:
             info, runtime, rels, f"move {src_rel} to {dst_rel}", "mcp.note_moved", write, journal, audit_detail,
         )
         out = {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
+        warnings: list[str] = []
+        if unfixed:
+            out["links_not_updated"] = sorted(unfixed)
+            warnings.append(
+                "These notes link here in a form that could not be rewritten automatically; open them and update the "
+                f"link by hand: {', '.join(sorted(unfixed))}."
+            )
         if dirty:
             out["links_skipped_uncommitted"] = sorted(dirty)
-            out["warning"] = "Some notes linking here have uncommitted changes and were left untouched; their links to the old name are now broken."
+            warnings.append("Some notes linking here have uncommitted changes and were left untouched; their links to the old name are now broken.")
+        if warnings:
+            out["warning"] = " ".join(warnings)
         return out
