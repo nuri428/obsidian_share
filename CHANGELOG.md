@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Sidebar tree: the folders a reader opened or closed are remembered across pages, the current note is highlighted (its folders are opened), and the sidebar's scroll position is kept (`static/js/sidebar.js`).
 - `EXTRA_ORIGINS`: extra origins trusted like `BASE_URL` (console CSRF check and the MCP Host/Origin check), e.g. a tailnet-only console address next to a public Funnel `BASE_URL`.
 - `run.sh`: starts the server with the `gh` token as the git PAT; `--funnel` publishes only `/mcp` through Tailscale Funnel and serves the whole app tailnet-only on `:8443`; `--funnel-off` removes it.
 

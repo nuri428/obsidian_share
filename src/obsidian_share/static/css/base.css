@@ -27,6 +27,7 @@ a:hover { text-decoration: underline; }
 .sidebar summary { cursor: pointer; color: var(--muted); }
 .sidebar a { display: block; padding: .1rem 0; color: var(--fg); }
 .sidebar a:hover { color: var(--accent); }
+.sidebar a[aria-current="page"] { color: var(--accent); font-weight: 600; background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding-left: .35rem; margin-left: -.35rem; }
 .content { padding: 1.5rem clamp(1rem, 4vw, 3rem); min-width: 0; }
 .footer { padding: 1rem; text-align: center; border-top: 1px solid var(--border); }
 

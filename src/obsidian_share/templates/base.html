@@ -30,7 +30,7 @@
   </header>
   <div class="layout">
     {% if tree %}
-    <nav class="sidebar" id="sidebar" aria-label="노트 목록">
+    <nav class="sidebar" id="sidebar" aria-label="노트 목록" data-key="{{ prefix }}">
       {% macro branch(node) %}
         <ul>
         {% for child in node.sorted_children() %}
@@ -44,6 +44,7 @@
       {% endmacro %}
       {{ branch(tree) }}
     </nav>
+    <script src="/static/js/sidebar.js"></script>
     {% endif %}
     <main class="content">{% block content %}{% endblock %}</main>
   </div>
