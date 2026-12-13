@@ -75,6 +75,19 @@ class VaultRegistry:
         self._started = False
 
     # ---- credentials -------------------------------------------------------------
+    def ambient_token_blocks_host(self, config: VaultConfig, new_host: str | None) -> bool:
+        """Does this vault have an environment or secret-file token (provisioned for the host it has TODAY) that
+        would be handed to ``new_host``? Such a token carries no host of its own, so it may only follow the vault to
+        a host the operator has listed in ``GIT_PAT_ALLOWED_HOSTS``."""
+        if new_host is None:
+            return False
+        held = resolve_credential(config.slug, host=None, env=self._env, secrets_dir=self._secrets_dir, db_value=None)
+        if held is None:
+            return False
+        environ = os.environ if self._env is None else self._env
+        listed = {part.strip().lower() for part in environ.get("GIT_PAT_ALLOWED_HOSTS", "").split(",") if part.strip()}
+        return new_host.lower() not in listed
+
     def auth_for(self, config: VaultConfig, url: str | None, *, ambient: bool = True) -> RemoteAuth | None:
         """Credential pinned to the host of ``url``. Only https remotes use tokens (ssh uses keys).
 

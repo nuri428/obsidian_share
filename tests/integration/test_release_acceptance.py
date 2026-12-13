@@ -219,3 +219,60 @@ def test_the_old_token_leaves_the_database_when_the_host_changes_so_a_restart_ca
     assert stored() is None, "a different host: the old token is GONE from the database, not just ignored in memory"
     asyncio.run(change("https://third.example/z.git", credential="a-token-for-the-third-host"))
     assert stored() == "a-token-for-the-third-host", "a token typed for the new host is the one that is kept"
+
+
+def test_a_token_from_the_environment_does_not_follow_a_vault_to_another_host_unless_that_host_is_listed(tmp_path, monkeypatch):
+    """An environment or secret-file token is provisioned for the host the vault has today and carries no host of its
+    own: moving the vault must not hand it to a new address (restart-proof: nothing is stored, the move is refused)."""
+    from sqlalchemy import select
+
+    from obsidian_share.admin.forms import FormError
+
+    con = Console(tmp_path)
+    con.create("main")
+    with con.state.sessions() as session:
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.git_url = "https://old.example/x.git"
+        session.commit()
+    admin = VaultAdmin(con.state)
+    local = Path(con.rows()[0].local_path)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None, *, ambient=True: (True, "ok"))
+
+    def move(url: str) -> str:
+        async def run() -> str:
+            try:
+                await admin.update_source("main", name="Main", branch="main", git_url=url, local_path=local, credential=None, clear_credential=False, actor="t", ip="127.0.0.1")
+            except FormError as exc:
+                return "; ".join(exc.errors)
+            return "saved"
+
+        return asyncio.run(run())
+
+    def url_now() -> str | None:
+        with con.state.sessions() as session:
+            return session.scalar(select(Vault.git_url).where(Vault.slug == "main"))
+
+    assert move("https://new.example/y.git") == "saved", "premise: with no ambient token the move is allowed"
+    assert move("https://old.example/x.git") == "saved"
+    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token"}
+    refused = move("https://evil.example/y.git")
+    assert "GIT_PAT_ALLOWED_HOSTS" in refused and url_now() == "https://old.example/x.git", "refused, and nothing changed"
+    assert move("https://old.example/other.git") == "saved", "the same host is not a move"
+    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token", "GIT_PAT_ALLOWED_HOSTS": "Trusted.Example"}
+    assert move("https://trusted.example/z.git") == "saved", "a host the operator listed may receive it (case-insensitive)"
+    con.registry._env = {}
+    assert move("https://anywhere.example/z.git") == "saved", "no token, nothing to protect"
+
+
+def test_a_secret_file_token_is_held_back_the_same_way(tmp_path):
+    from obsidian_share.vault.registry import VaultConfig  # noqa: F401 - the config type the helper takes
+
+    con = Console(tmp_path)
+    con.create("main")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "git_pat_main").write_text("a-secret-file-token\n", encoding="utf-8")
+    con.registry._secrets_dir = secrets
+    config = con.registry.get("main").config
+    assert con.registry.ambient_token_blocks_host(config, "elsewhere.example") is True
+    assert con.registry.ambient_token_blocks_host(config, None) is False
