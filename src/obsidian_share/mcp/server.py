@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
@@ -41,8 +41,8 @@ MAX_MCP_BODY = MAX_NOTE_BYTES * 2 + 64 * 1024  # a note, JSON-escaped, plus enve
 INSTRUCTIONS = """\
 Read, search and edit an Obsidian vault that is kept in git. You see the WHOLE vault, public and
 private notes alike; every note reports its `visibility` (what the anonymous website shows).
-Workflow: search_notes/list_notes -> read_note (gives `sha`) -> update_note(expected_sha=sha).
-Prefer append_to_note for additions. Paths are vault-relative and end in .md. Wikilinks use
+Workflow: obsidian_search_notes / obsidian_list_notes -> obsidian_read_note (gives `sha`) ->
+obsidian_update_note(expected_sha=sha). Prefer obsidian_append_to_note for additions. Paths are vault-relative and end in .md. Wikilinks use
 [[Note Name]]. Every write becomes a git commit. Making a private note public needs
 confirm_public=true; do that only when the user asked to publish.
 """
@@ -50,7 +50,7 @@ confirm_public=true; do that only when the user asked to publish.
 Vault = Annotated[str | None, Field(description="Vault slug. Optional when the token can use only one vault or the default vault.")]
 Path_ = Annotated[str, Field(description="Vault-relative note path ending in .md, e.g. 'projects/Plan.md'.", min_length=1, max_length=400)]
 Confirm = Annotated[bool, Field(description="Set true ONLY if the user asked to publish: it allows this change to make a private note public on the open website.")]
-Visibility = Annotated[str, Field(description="Filter: 'all' (default), 'public' or 'private'.")]
+Visibility = Annotated[Literal["all", "public", "private"], Field(description="Filter by what the anonymous website shows. Default 'all'.")]
 
 READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
@@ -93,14 +93,16 @@ async def _now(value: Callable[[], Any]) -> Any:
 
 def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService) -> FastMCP:
     service = NoteService(registry, audit)
-    mcp = FastMCP("obsidian", instructions=INSTRUCTIONS, auth=TokenAuth(tokens), mask_error_details=True)
+    mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, auth=TokenAuth(tokens), mask_error_details=True)
 
-    @mcp.tool(name="list_vaults", annotations=READ)
+    @mcp.tool(name="obsidian_list_vaults", annotations=READ)
     async def list_vaults() -> dict[str, Any]:
-        """List the vaults this token can use, with note counts and whether each is writable."""
+        """List the vaults this token can use.
+
+        Returns {vaults: [{slug, name, notes, default, writable, read_only_reason}]}."""
         return await _guard(_now(lambda: service.list_vaults(_caller())))
 
-    @mcp.tool(name="list_notes", annotations=READ)
+    @mcp.tool(name="obsidian_list_notes", annotations=READ)
     async def list_notes(
         vault: Vault = None,
         folder: Annotated[str | None, Field(description="Only notes under this folder, e.g. 'projects'.")] = None,
@@ -109,15 +111,20 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         limit: Annotated[int, Field(ge=1, le=MAX_LIST_LIMIT)] = DEFAULT_LIST_LIMIT,
         cursor: Annotated[str | None, Field(description="next_cursor from the previous call.")] = None,
     ) -> dict[str, Any]:
-        """List notes (path, title, tags, visibility), sorted by path. Paginated: pass next_cursor to continue."""
+        """List notes sorted by path. Paginated: while has_more is true, pass next_cursor as `cursor`.
+
+        Returns {notes: [{path, title, tags, visibility: {public, reason}, size}], total, count, has_more, next_cursor}."""
         return await _guard(_now(lambda: service.list_notes(_caller(), vault, folder, tag, visibility, limit, cursor)))
 
-    @mcp.tool(name="read_note", annotations=READ)
+    @mcp.tool(name="obsidian_read_note", annotations=READ)
     async def read_note(path: Path_, vault: Vault = None) -> dict[str, Any]:
-        """Read a note: full Markdown, frontmatter, tags, sha (needed to update), visibility, outgoing links and backlinks."""
+        """Read one note.
+
+        Returns {path, title, content (full Markdown), sha (pass as expected_sha to update/delete), frontmatter, tags,
+        visibility: {public, reason}, size, modified, outlinks, backlinks, unresolved_links}."""
         return await _guard(_now(lambda: service.read_note(_caller(), vault, path)))
 
-    @mcp.tool(name="search_notes", annotations=READ)
+    @mcp.tool(name="obsidian_search_notes", annotations=READ)
     async def search_notes(
         query: Annotated[str, Field(description="Text to find in titles, paths, tags and bodies.", min_length=1, max_length=200)],
         vault: Vault = None,
@@ -126,42 +133,52 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         folder: Annotated[str | None, Field(description="Only notes under this folder.")] = None,
         visibility: Visibility = "all",
     ) -> dict[str, Any]:
-        """Search ALL notes (public and private). Returns path, title, score, a snippet and whether the note is public."""
+        """Search ALL notes, public and private.
+
+        Returns {results: [{path, title, score, snippet, public}], count, total, has_more}."""
         return await _guard(_now(lambda: service.search_notes(_caller(), vault, query, limit, tag, folder, visibility)))
 
-    @mcp.tool(name="get_links", annotations=READ)
+    @mcp.tool(name="obsidian_get_links", annotations=READ)
     async def get_links(
         path: Path_, vault: Vault = None,
         depth: Annotated[int, Field(ge=1, le=3, description="How many link hops around the note (1-3).")] = 1,
     ) -> dict[str, Any]:
-        """The local link graph around a note (nodes and edges), including private notes."""
+        """The local link graph around a note, including private notes.
+
+        Returns {center, nodes: [{id, ...}], edges: [{source, target}]}."""
         return await _guard(_now(lambda: service.get_links(_caller(), vault, path, depth)))
 
-    @mcp.tool(name="vault_status", annotations=READ)
+    @mcp.tool(name="obsidian_vault_status", annotations=READ)
     async def vault_status(vault: Vault = None) -> dict[str, Any]:
-        """Sync state of a vault: writable?, last sync, last error, commits not yet pushed."""
+        """Sync state of a vault.
+
+        Returns {slug, name, notes, writable, read_only_reason, warnings, sync: {state, last_error, last_sync_at, unpushed_commits}}."""
         return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
 
-    @mcp.tool(name="create_note", annotations=WRITE)
+    @mcp.tool(name="obsidian_create_note", annotations=WRITE)
     async def create_note(
         path: Path_,
         content: Annotated[str, Field(description="Full Markdown, optionally starting with YAML frontmatter.")],
         vault: Vault = None, confirm_public: Confirm = False,
     ) -> dict[str, Any]:
-        """Create a new note and commit it. Fails if the note already exists (use update_note or append_to_note)."""
+        """Create a new note and commit it. Fails if the note already exists (use obsidian_update_note or obsidian_append_to_note).
+
+        Returns {path, commit, sha, visibility, created}."""
         return await _guard(service.create_note(_caller(), vault, path, content, confirm_public))
 
-    @mcp.tool(name="update_note", annotations=WRITE)
+    @mcp.tool(name="obsidian_update_note", annotations=WRITE)
     async def update_note(
         path: Path_,
         content: Annotated[str, Field(description="The complete new Markdown for the note (replaces the old content).")],
         expected_sha: Annotated[str, Field(description="The `sha` returned by read_note. The update is refused if the note changed since.")],
         vault: Vault = None, confirm_public: Confirm = False,
     ) -> dict[str, Any]:
-        """Replace a note's content (optimistic concurrency via expected_sha) and commit it."""
+        """Replace a note's content (optimistic concurrency via expected_sha) and commit it.
+
+        Returns {path, commit, sha, visibility, changed}. On a stale sha it fails with Conflict: re-read and retry."""
         return await _guard(service.update_note(_caller(), vault, path, content, expected_sha, confirm_public))
 
-    @mcp.tool(name="append_to_note", annotations=WRITE)
+    @mcp.tool(name="obsidian_append_to_note", annotations=WRITE)
     async def append_to_note(
         path: Path_,
         text: Annotated[str, Field(description="Markdown to append.")],
@@ -170,10 +187,12 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         expected_sha: Annotated[str | None, Field(description="Optional: refuse if the note changed since this sha.")] = None,
         confirm_public: Confirm = False,
     ) -> dict[str, Any]:
-        """Append text to a note (at the end, or under a heading) and commit. Safe against concurrent edits."""
+        """Append text to a note (at the end, or under a heading) and commit. Safe against concurrent edits.
+
+        Returns {path, commit, sha, visibility, changed}."""
         return await _guard(service.append_to_note(_caller(), vault, path, text, heading, expected_sha, confirm_public))
 
-    @mcp.tool(name="set_visibility", annotations=WRITE)
+    @mcp.tool(name="obsidian_set_visibility", annotations=WRITE)
     async def set_visibility(
         path: Path_,
         public: Annotated[bool, Field(description="true: publish on the open website; false: hide it.")],
@@ -183,21 +202,25 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         whether the note is actually public (a private tag or rule can still win)."""
         return await _guard(service.set_visibility(_caller(), vault, path, public, confirm_public))
 
-    @mcp.tool(name="move_note", annotations=WRITE)
+    @mcp.tool(name="obsidian_move_note", annotations=WRITE)
     async def move_note(
         src: Path_, dst: Path_, vault: Vault = None,
         update_links: Annotated[bool, Field(description="Rewrite [[wikilinks]] in other notes that point to this note.")] = True,
         confirm_public: Confirm = False,
     ) -> dict[str, Any]:
-        """Rename/move a note and (by default) fix the wikilinks pointing at it, as ONE commit."""
+        """Rename/move a note and (by default) fix the wikilinks pointing at it, as ONE commit.
+
+        Returns {path (new), moved_from, commit, sha, visibility, links_updated: [paths], links_skipped_uncommitted?}."""
         return await _guard(service.move_note(_caller(), vault, src, dst, update_links, confirm_public))
 
-    @mcp.tool(name="delete_note", annotations=DESTRUCTIVE)
+    @mcp.tool(name="obsidian_delete_note", annotations=DESTRUCTIVE)
     async def delete_note(
         path: Path_, vault: Vault = None,
         expected_sha: Annotated[str | None, Field(description="Optional: refuse if the note changed since this sha.")] = None,
     ) -> dict[str, Any]:
-        """Delete a note and commit the deletion (recoverable from git history)."""
+        """Delete a note and commit the deletion (recoverable from git history).
+
+        Returns {path, deleted, commit}."""
         return await _guard(service.delete_note(_caller(), vault, path, expected_sha))
 
     return mcp

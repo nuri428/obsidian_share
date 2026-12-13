@@ -1,0 +1,42 @@
+<evaluation>
+  <qa_pair>
+    <question>The decision note that chose PostgreSQL names an owner. What is that person's role, as written in their own note?</question>
+    <answer>Staff Engineer</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Counting private notes as well as public ones, how many notes in the vault are tagged "decision"?</question>
+    <answer>3</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>One private decision note states a monthly hosting budget in euros. What is the exact amount, written with its currency symbol and thousands separator?</question>
+    <answer>€3,850</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which note is linked to from the largest number of other notes? Give the note's file name without the .md extension.</question>
+    <answer>Mira Chen</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The kickoff meeting lists its attendees. Which attendee does not own any decision note? Give the full name.</question>
+    <answer>Soo-jin Park</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The Korean glossary entry defines a p99 latency target. How many milliseconds is it?</question>
+    <answer>250</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which risk note is linked from both the hosting decision and the review meeting? Give its title.</question>
+    <answer>Vendor lock-in</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>How many notes would an anonymous visitor to the website be able to see (public notes only)?</question>
+    <answer>8</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>In the private review meeting, who is assigned the action item about the vendor lock-in exit plan, and by what date (YYYY-MM-DD)? Answer as "Name, date".</question>
+    <answer>Jonas Weber, 2026-04-01</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The decision whose chosen technology is NATS JetStream has a date in its frontmatter. What is it?</question>
+    <answer>2026-03-09</answer>
+  </qa_pair>
+</evaluation>

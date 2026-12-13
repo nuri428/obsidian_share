@@ -169,10 +169,12 @@ class TokenService:
             reachable = frozenset(v.slug for v in row.vaults if v.enabled) if row is not None else frozenset()
             if row is None or self._status(row, now) != "active" or not row.user.is_active or not reachable:
                 return None
+            # a demoted administrator's old write tokens must not keep working
+            scopes = frozenset(row.scopes) - (frozenset() if row.user.role == "admin" else frozenset({"write"}))
             if row.last_used_at is None or now - row.last_used_at >= LAST_USED_INTERVAL:
                 row.last_used_at = now
                 session.commit()
             return TokenInfo(
                 token_id=row.id, name=row.name, prefix=row.prefix, owner_id=row.user_id, owner=row.user.username,
-                scopes=frozenset(row.scopes), vault_slugs=reachable,
+                scopes=scopes, vault_slugs=reachable,
             )

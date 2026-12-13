@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from obsidian_share.vault.index import MAX_NOTE_BYTES
+from obsidian_share.vault.parser import heading_title
 from obsidian_share.vault.paths import PathError, resolve_in_vault
 from obsidian_share.vault.walk import read_regular_file
 
@@ -43,20 +44,20 @@ def read_for_edit(root: Path, rel: str) -> tuple[EditRead, str]:
     """Current disk state of a note: (raw bytes + sha, text normalised to LF without a BOM)."""
     read = read_regular_file(root, rel, max_bytes=MAX_NOTE_BYTES)
     if read is None:
-        raise NoteWriteError(f"Note not found: {rel}. Use list_notes or search_notes to find the right path.")
+        raise NoteWriteError(f"Note not found: {rel}. Use obsidian_list_notes or obsidian_search_notes to find the right path.")
     if read.oversize:
         raise NoteWriteError(f"Note is too large (over {MAX_NOTE_BYTES} bytes) to edit through MCP.")
     try:
         text = read.data.decode("utf-8")
     except UnicodeDecodeError:
         raise NoteWriteError("Note is not valid UTF-8 and cannot be edited through MCP.") from None
-    normalised = text.removeprefix("﻿").replace("\r\n", "\n")
+    normalised = text.removeprefix("\ufeff").replace("\r\n", "\n")
     return EditRead(read.data, sha_of(read.data), read.mtime), normalised
 
 
 def encode_like(original: bytes | None, text: str) -> bytes:
     """Encode ``text`` the way ``original`` was written: keep a BOM, keep the dominant line ending."""
-    body = text.removeprefix("﻿").replace("\r\n", "\n")
+    body = text.lstrip("\ufeff").replace("\r\n", "\n")  # every leading BOM: the index strips exactly one
     bom = b""
     if original is not None:
         bom = BOM if original.startswith(BOM) else b""
@@ -103,12 +104,13 @@ def set_frontmatter_flag(text: str, key: str, value: bool) -> str:
     inner = match.group(1)
     lines = inner.splitlines(keepends=True)
     top_level = re.compile(rf"{re.escape(key)}[ \t]*:")
+    found = False
     for index, existing in enumerate(lines):
-        if top_level.match(existing):
+        if top_level.match(existing):  # EVERY top-level occurrence: YAML lets the last duplicate win
             ending = existing[len(existing.rstrip("\r\n")) :]
             lines[index] = line + (ending or "")
-            break
-    else:
+            found = True
+    if not found:
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += nl
         lines.append(line + nl)
@@ -116,7 +118,7 @@ def set_frontmatter_flag(text: str, key: str, value: bool) -> str:
 
 
 # ---- append -------------------------------------------------------------------------------------
-_HEADING = re.compile(r"(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*\r?\n?")
+_HEADING = re.compile(r"(#{1,6})[ \t]+([^\r\n]*)\r?\n?")  # linear: closing #s are trimmed in Python
 _FENCE = re.compile(r"[ \t]{0,3}(```|~~~)")
 
 
@@ -130,11 +132,11 @@ def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
             fence = None if fence == marker.group(1) else (fence or marker.group(1))
             continue
         if fence is None and (m := _HEADING.fullmatch(raw)):
-            found.append((index, len(m.group(1)), m.group(2).strip()))
+            found.append((index, len(m.group(1)), heading_title(m.group(2))))
     return found
 
 
-def append_text(text: str, addition: str, heading: str | None = None) -> str:
+def append_text(text: str, addition: str, heading: str | None = None, *, list_headings: bool = True) -> str:
     block = addition.rstrip("\n") + "\n"
     if heading is None:
         if not text:
@@ -153,13 +155,15 @@ def append_text(text: str, addition: str, heading: str | None = None) -> str:
             lines[end - 1] += "\n"
         lines[end:end] = [block]
         return "".join(lines)
+    if not list_headings:  # a token without read access must not learn what the note contains
+        raise NoteWriteError(f"Heading not found: {heading!r}.")
     existing = ", ".join(repr(title) for _, _, title in headings[:20]) or "none"
     raise NoteWriteError(f"Heading not found: {heading!r}. Headings in this note: {existing}.")
 
 
 # ---- links ----------------------------------------------------------------------------------------
 _CODE = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", re.DOTALL)
-_WIKILINK = re.compile(r"(!?\[\[)([^\]|#\n]+?)((?:#[^\]|\n]*)?(?:\|[^\]\n]*)?)\]\]")
+_WIKILINK = re.compile(r"(!?\[\[)([^\[\]|#\n]+?)((?:#[^\[\]|\n]*)?(?:\|[^\[\]\n]*)?)\]\]")  # no "[" inside: keeps matching linear
 
 
 def rewrite_wikilinks(

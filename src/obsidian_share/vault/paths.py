@@ -16,8 +16,10 @@ _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 
 
 def is_blocked_segment(name: str) -> bool:
-    """Case-insensitive: on APFS/NTFS ``.GIT`` is the real ``.git`` directory."""
-    return name.casefold() in _BLOCKED_FOLDED
+    """Case-insensitive: on APFS/NTFS ``.GIT`` is the real ``.git`` directory. Format characters
+    (zero-width space/joiner...) are ignored by some filesystems (HFS+), so they are dropped first."""
+    visible = "".join(ch for ch in name if unicodedata.category(ch) != "Cf")
+    return visible.casefold() in _BLOCKED_FOLDED
 
 
 class PathError(ValueError):

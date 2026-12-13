@@ -405,6 +405,20 @@ class GitRepo:
         )
         return self.head()
 
+    def unstage(self, paths: Sequence[str]) -> None:
+        """Reset the index entries of ``paths`` to HEAD (undo of our own ``git add``); the work tree is untouched."""
+        rels = [normalize_rel(p) for p in paths]
+        if rels:
+            self._git("reset", "-q", "--", *rels, retry_lock=True)
+
+    def changed_among(self, paths: Sequence[str]) -> set[str]:
+        """Which of ``paths`` differ from HEAD (staged or not): someone's uncommitted work."""
+        rels = [normalize_rel(p) for p in paths]
+        if not rels:
+            return set()
+        out = self._git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD", "--", *rels)
+        return {f for f in out.stdout.split("\0") if f}
+
     # ---- syncing -----------------------------------------------------------------
     def fetch(self, auth: RemoteAuth | None = None) -> None:
         refspec = f"+refs/heads/{self.branch}:{self._remote_ref}"

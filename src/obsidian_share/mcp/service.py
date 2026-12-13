@@ -105,7 +105,7 @@ class NoteService:
                 raise McpError(f"Specify `vault`. Vaults this token can use: {', '.join(allowed) or 'none'}.")
         runtime = self._registry.get(slug) if slug in info.vault_slugs else None
         if runtime is None or not runtime.config.enabled or not info.allows(slug, scope):
-            raise McpError(f"Vault {slug!r} was not found or this token cannot access it. Call list_vaults to see the vaults available to you.")
+            raise McpError(f"Vault {slug!r} was not found or this token cannot access it. Call obsidian_list_vaults to see the vaults available to you.")
         return runtime
 
     @staticmethod
@@ -118,10 +118,16 @@ class NoteService:
             raise McpError(f"Invalid note path {path!r}: {exc}. Use a vault-relative path ending in .md, e.g. 'folder/Note.md'.") from None
 
     @staticmethod
+    def _writable_name(rel: str) -> None:
+        stem = PurePosixPath(rel).stem
+        if any(ch in stem for ch in "|#^[]"):
+            raise McpError("Note names may not contain | # ^ [ or ] (they break [[wikilinks]]). Choose a simpler file name.")
+
+    @staticmethod
     def _record(runtime: VaultRuntime, rel: str) -> NoteRecord:
         rec = runtime.index.snapshot().get(rel)
         if rec is None:
-            raise McpError(f"Note not found: {rel}. Use list_notes or search_notes to find the right path.")
+            raise McpError(f"Note not found: {rel}. Use obsidian_list_notes or obsidian_search_notes to find the right path.")
         return rec
 
     # ------------------------------------------------------------------ reads
@@ -169,7 +175,7 @@ class NoteService:
                 {"path": r.path, "title": r.title, "tags": sorted(r.parsed.tags), "visibility": _vis(r), "size": r.size}
                 for r in page
             ],
-            "total": len(rows),
+            "total": len(rows), "count": len(page), "has_more": more,
             "next_cursor": str(offset + limit) if more else None,
         }
 
@@ -210,7 +216,7 @@ class NoteService:
         hits = runtime.index.snapshot().search(query, public_only=False, limit=10_000, tag=tag, folder=folder)
         if visibility != "all":
             hits = [h for h in hits if h["public"] == (visibility == "public")]
-        return {"results": hits[:limit], "total": len(hits), "truncated": len(hits) > limit}
+        return {"results": hits[:limit], "count": min(limit, len(hits)), "total": len(hits), "has_more": len(hits) > limit}
 
     def get_links(self, info: TokenInfo, vault: str | None, path: str, depth: int) -> dict[str, Any]:
         runtime = self.runtime_for(info, vault, "read")
@@ -242,11 +248,15 @@ class NoteService:
 
     @staticmethod
     def _guard_publication(
-        runtime: VaultRuntime, rel: str, new_text: str, *, old_rel: str | None, old_text: str | None, confirm: bool
+        runtime: VaultRuntime, rel: str, new_text: str, *, original: bytes | None,
+        old_rel: str | None, old_text: str | None, confirm: bool,
     ) -> None:
-        """Turning a private note public publishes it to the open web: require explicit confirmation."""
+        """Turning a private note public publishes it to the open web: require explicit confirmation.
+        The decision is made on the bytes that will really be written, parsed exactly as the index
+        parses them (a leading BOM must not hide frontmatter from the guard but not from the index)."""
         rules = runtime.index.rules
-        now_public = evaluate(rel, parse_note(new_text), rules)
+        indexed = encode_like(original, new_text).decode("utf-8").removeprefix("\ufeff")
+        now_public = evaluate(rel, parse_note(indexed), rules)
         was_public = old_text is not None and evaluate(old_rel or rel, parse_note(old_text), rules).public
         if now_public.public and not was_public and not confirm:
             raise NoteWriteError(
@@ -260,12 +270,34 @@ class NoteService:
         write: Callable[[], None], journal: _Journal, detail: dict[str, Any],
     ) -> str | None:
         author = Identity.sanitized(f"{info.name} via MCP", f"{info.owner}@obsidian-share")
-        sha = await runtime.acommit(rels, f"mcp: {message}", author=author, write=write, rollback=journal.undo)
-        await asyncio.to_thread(
-            self._audit.record, f"mcp:{info.name}", action, target=f"{runtime.config.slug}:{rels[0]}",
-            detail={"token": info.prefix, "owner": info.owner, "commit": sha, **detail},
-        )
+
+        def rollback() -> None:
+            journal.undo()  # files first, then the index: nothing of ours may stay staged
+            if runtime.repo is not None:
+                try:
+                    runtime.repo.unstage(rels)
+                except Exception:
+                    log.warning("could not unstage after a refused commit", exc_info=True)
+
+        sha = await runtime.acommit(rels, f"mcp: {message}", author=author, write=write, rollback=rollback)
+        try:
+            await asyncio.to_thread(
+                self._audit.record, f"mcp:{info.name}", action, target=f"{runtime.config.slug}:{rels[0]}",
+                detail={"token": info.prefix, "owner": info.owner, "commit": sha, **detail},
+            )
+        except Exception:
+            log.exception("audit record failed for an MCP write that was committed (%s %s)", action, rels[0])
         return sha
+
+    @staticmethod
+    def _conflict(info: TokenInfo, rel: str, sha: str) -> NoteWriteError:
+        """A stale expected_sha. The current sha is only revealed to tokens that may read the note."""
+        if "read" in info.scopes:
+            return NoteWriteError(
+                f"Conflict: {rel} changed since you read it (current sha {sha}). Call obsidian_read_note again, "
+                "merge your change into the new content, and retry with the new sha."
+            )
+        return NoteWriteError(f"Conflict: {rel} changed since the sha you passed. Re-read it with a token that can read, then retry.")
 
     @staticmethod
     def _fresh(runtime: VaultRuntime, rel: str) -> NoteRecord | None:
@@ -292,15 +324,16 @@ class NoteService:
     async def create_note(self, info: TokenInfo, vault: str | None, path: str, content: str, confirm_public: bool) -> dict[str, Any]:
         runtime = self.runtime_for(info, vault, "write")
         rel = self._rel(path)
+        self._writable_name(rel)
         self._check_size(content)
         if self._fresh(runtime, rel) is not None:
-            raise McpError(f"Note already exists: {rel}. Use update_note (with expected_sha from read_note) or append_to_note.")
+            raise McpError(f"Note already exists: {rel}. Use obsidian_update_note (with expected_sha from obsidian_read_note) or obsidian_append_to_note.")
         journal = _Journal()
 
         def write() -> None:
             if (runtime.root / rel).exists() or resolve_in_vault(runtime.root, rel).exists():
-                raise NoteWriteError(f"Note already exists: {rel}. Use update_note or append_to_note.")
-            self._guard_publication(runtime, rel, content, old_rel=None, old_text=None, confirm=confirm_public)
+                raise NoteWriteError(f"Note already exists: {rel}. Use obsidian_update_note or obsidian_append_to_note.")
+            self._guard_publication(runtime, rel, content, original=None, old_rel=None, old_text=None, confirm=confirm_public)
             self._remember(journal, runtime, rel, None)
             atomic_write(runtime.root, rel, encode_like(None, content))
 
@@ -319,11 +352,8 @@ class NoteService:
         def write() -> None:
             read, old_text = read_for_edit(runtime.root, rel)
             if read.sha != expected_sha:
-                raise NoteWriteError(
-                    f"Conflict: {rel} changed since you read it (current sha {read.sha}). "
-                    "Call read_note again, merge your change into the new content, and retry with the new sha."
-                )
-            self._guard_publication(runtime, rel, content, old_rel=rel, old_text=old_text, confirm=confirm_public)
+                raise self._conflict(info, rel, read.sha)
+            self._guard_publication(runtime, rel, content, original=read.data, old_rel=rel, old_text=old_text, confirm=confirm_public)
             self._remember(journal, runtime, rel, read.data)
             atomic_write(runtime.root, rel, encode_like(read.data, content))
 
@@ -343,10 +373,10 @@ class NoteService:
         def write() -> None:
             read, old_text = read_for_edit(runtime.root, rel)
             if expected_sha is not None and read.sha != expected_sha:
-                raise NoteWriteError(f"Conflict: {rel} changed (current sha {read.sha}). Call read_note and retry.")
-            new_text = append_text(old_text, text, heading)
+                raise self._conflict(info, rel, read.sha)
+            new_text = append_text(old_text, text, heading, list_headings="read" in info.scopes)
             self._check_size(new_text, "the resulting note")
-            self._guard_publication(runtime, rel, new_text, old_rel=rel, old_text=old_text, confirm=confirm_public)
+            self._guard_publication(runtime, rel, new_text, original=read.data, old_rel=rel, old_text=old_text, confirm=confirm_public)
             self._remember(journal, runtime, rel, read.data)
             atomic_write(runtime.root, rel, encode_like(read.data, new_text))
 
@@ -365,7 +395,7 @@ class NoteService:
         def write() -> None:
             read, old_text = read_for_edit(runtime.root, rel)
             new_text = set_frontmatter_flag(old_text, key, public)
-            self._guard_publication(runtime, rel, new_text, old_rel=rel, old_text=old_text, confirm=confirm_public)
+            self._guard_publication(runtime, rel, new_text, original=read.data, old_rel=rel, old_text=old_text, confirm=confirm_public)
             self._remember(journal, runtime, rel, read.data)
             atomic_write(runtime.root, rel, encode_like(read.data, new_text))
 
@@ -374,10 +404,12 @@ class NoteService:
             write, journal, {"requested_public": public},
         )
         out = self._result(runtime, rel, sha, changed=sha is not None)
-        if public and not out.get("visibility", {}).get("public", False):
+        actual = out.get("visibility", {}).get("public", False)
+        if actual != public:
+            state = "private" if public else "PUBLIC"
             out["warning"] = (
-                f"`{key}: true` is set, but the note is still private because: {out['visibility']['reason']}. "
-                "Remove the conflicting private tag or rule to publish it."
+                f"`{key}: {str(public).lower()}` is set, but the note is still {state} because: "
+                f"{out['visibility']['reason']}. Remove the conflicting tag, rule or duplicate frontmatter key."
             )
         return out
 
@@ -390,7 +422,7 @@ class NoteService:
         def write() -> None:
             read, _ = read_for_edit(runtime.root, rel)
             if expected_sha is not None and read.sha != expected_sha:
-                raise NoteWriteError(f"Conflict: {rel} changed (current sha {read.sha}). Call read_note and retry.")
+                raise self._conflict(info, rel, read.sha)
             self._remember(journal, runtime, rel, read.data)
             resolve_in_vault(runtime.root, rel).unlink()
 
@@ -404,11 +436,12 @@ class NoteService:
         src_rel, dst_rel = self._rel(src), self._rel(dst)
         if src_rel == dst_rel:
             raise McpError("src and dst are the same path.")
+        self._writable_name(dst_rel)
         snap = runtime.index.snapshot()
         self._record(runtime, src_rel)
         if snap.get(dst_rel) is not None:
             raise McpError(f"Destination already exists: {dst_rel}. Choose another path or delete it first.")
-        linkers = [p for p in snap.backlinks(src_rel, public_only=False) if p != src_rel] if update_links else []
+        candidates = [p for p in snap.backlinks(src_rel, public_only=False) if p != src_rel] if update_links else []
         dst_noext = dst_rel[:-3]
         stems = Counter(PurePosixPath(p).stem for p in snap.paths() if p != src_rel)
         short = PurePosixPath(dst_rel).stem
@@ -419,17 +452,27 @@ class NoteService:
         def resolves(raw: str) -> str | None:
             return snap.resolve_link(raw, public_only=False)
 
+        def would_change(linker: str) -> bool:
+            rec = snap.get(linker)
+            return rec is not None and rewrite_wikilinks(rec.text, source=src_rel, resolves=resolves, new_target=new_target) != rec.text
+
+        edits = [p for p in candidates if would_change(p)]
+        # a note with uncommitted work is never rewritten (and never committed) by an agent
+        dirty = runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
+        linkers = [p for p in edits if p not in dirty]
         journal = _Journal()
         changed: list[str] = []
 
         def write() -> None:
-            _, src_text = read_for_edit(runtime.root, src_rel)
+            src_read, src_text = read_for_edit(runtime.root, src_rel)
             src_abs = resolve_in_vault(runtime.root, src_rel)
             dst_abs = resolve_in_vault(runtime.root, dst_rel)
             if dst_abs.exists() or (runtime.root / dst_rel).exists():
                 raise NoteWriteError(f"Destination already exists: {dst_rel}.")
-            self._guard_publication(runtime, dst_rel, src_text, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
+            self._guard_publication(runtime, dst_rel, src_text, original=src_read.data, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
             plan: list[tuple[str, bytes, bytes]] = []  # decide every rewrite BEFORE touching the disk
+            if runtime.repo is not None and (late := runtime.repo.changed_among([src_rel, *linkers])):
+                raise NoteWriteError(f"Uncommitted changes appeared in {', '.join(sorted(late))}; commit or discard them first, then retry.")
             for linker in linkers:
                 read, text = read_for_edit(runtime.root, linker)
                 updated = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
@@ -448,4 +491,8 @@ class NoteService:
             info, runtime, rels, f"move {src_rel} -> {dst_rel}", "mcp.note_moved", write, journal,
             {"to": dst_rel, "links_updated": len(changed)},
         )
-        return {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
+        out = {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
+        if dirty:
+            out["links_skipped_uncommitted"] = sorted(dirty)
+            out["warning"] = "Some notes linking here have uncommitted changes and were left untouched; their links to the old name are now broken."
+        return out

@@ -3,6 +3,7 @@
 import hashlib
 import os
 import stat
+import time
 
 import pytest
 
@@ -158,3 +159,53 @@ def test_rewrite_keeps_alias_heading_and_embed_markers():
 def test_rewrite_leaves_code_blocks_and_inline_code_alone():
     text = "`[[Note]]` and [[Note]]\n```\n[[Note]]\n```\n"
     assert rewrite(text) == "`[[Note]]` and [[new/Renamed]]\n```\n[[Note]]\n```\n"
+
+
+# --- review findings: adversarial input must never stall the process ---------------------------------------
+def timed(fn, *args, **kwargs):
+    started = time.perf_counter()
+    result = fn(*args, **kwargs)
+    return result, time.perf_counter() - started
+
+
+@pytest.mark.parametrize("size", [50_000, 2_000_000])
+def test_heading_search_is_linear_on_adversarial_lines(size):
+    text = "# a" + " " * size + "x\n## " + "#" * 1000 + "\nbody\n"
+    _, took = timed(lambda: append_text(text, "n", heading="a" + " " * size + "x"))
+    assert took < 1.5, f"{took:.1f}s"
+
+
+@pytest.mark.parametrize("payload", ["[[a" * 100_000, "[[" + "a#" * 100_000, "![[" + "|" * 200_000 + "x", "[[a|" + "[" * 200_000])
+def test_wikilink_rewriting_is_linear_on_adversarial_text(payload):
+    out, took = timed(rewrite_wikilinks, payload, source="x.md", resolves=lambda raw: None, new_target=lambda raw: raw)
+    assert out == payload and took < 1.5, f"{took:.1f}s"
+
+
+def test_closing_hashes_are_trimmed_from_headings_without_regex_backtracking():
+    text = "## Plan ##\nx\n## Done\ny\n"
+    assert append_text(text, "n", heading="Plan") == "## Plan ##\nx\nn\n## Done\ny\n"
+    assert append_text("## C#\nx\n", "n", heading="C#") == "## C#\nx\nn\n", "a # that is part of the title stays"
+
+
+def test_every_leading_bom_is_dropped_so_the_guard_and_the_index_agree():
+    assert encode_like(None, "\ufeff\ufeffhello") == b"hello"
+    assert encode_like(b"\xef\xbb\xbfold", "\ufeff\ufeffnew") == b"\xef\xbb\xbfnew"
+
+
+def test_all_duplicate_frontmatter_keys_are_rewritten():
+    text = "---\npublish: true\ntitle: x\npublish: yes\n---\nb\n"
+    assert set_frontmatter_flag(text, "publish", False) == "---\npublish: false\ntitle: x\npublish: false\n---\nb\n"
+
+
+def test_heading_errors_can_hide_the_notes_contents():
+    with pytest.raises(NoteWriteError) as hidden:
+        append_text("# Secret title\n", "n", heading="Nope", list_headings=False)
+    assert "Secret title" not in str(hidden.value)
+
+
+def test_zero_width_characters_cannot_disguise_a_blocked_folder():
+    from obsidian_share.vault.paths import PathError, normalize_rel
+
+    for sneaky in [".git\u200b/x.md", ".g\u200bit/x.md", ".obsidian\u2060/x.md", "a/.\u200dgit/config.md"]:
+        with pytest.raises(PathError):
+            normalize_rel(sneaky)

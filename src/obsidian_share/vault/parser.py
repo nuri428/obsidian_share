@@ -20,7 +20,20 @@ _WIKILINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\
 # keeps matching linear; the (?<!\w) guards stop a regex engine retrying inside long runs.
 _TAG = re.compile(r"(?<![\w/#&])#((?=[\w/-]*[^\W\d])[\w/-]+)", re.UNICODE)
 _URL = re.compile(r"(?<!\w)\w+://\S+")
-_H1 = re.compile(r"^#[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
+# One non-backtracking pattern per line; closing #s and spaces are trimmed in Python (heading_title).
+# The earlier ``(.+?)[ \t]*#*[ \t]*$`` was polynomial: one 20 KB line froze the whole process.
+_H1 = re.compile(r"^#[ \t]+([^\r\n]+)", re.MULTILINE)
+MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: unbounded length is quadratic
+MAX_TAG_DEPTH = 8
+
+
+def heading_title(raw: str) -> str:
+    """Heading text without the optional closing #s (CommonMark: they must follow a space)."""
+    text = raw.rstrip(" \t")
+    bare = text.rstrip("#")
+    if bare != text and (not bare or bare[-1] in " \t"):
+        text = bare.rstrip(" \t")
+    return text.strip()
 
 
 @dataclass(frozen=True)
@@ -44,7 +57,7 @@ class ParsedNote:
         if isinstance(fm_title, str) and fm_title.strip():
             return fm_title.strip()
         match = _H1.search(_strip_code(self.body))
-        return match.group(1) if match else fallback
+        return (heading_title(match.group(1)) or fallback) if match else fallback
 
 
 def _fenced_lines_removed(text: str) -> str:
@@ -85,6 +98,8 @@ def _as_list(value: Any) -> list[str]:
 
 def _expand_nested(tag: str) -> set[str]:
     parts = tag.split("/")
+    if len(tag) > MAX_TAG_LENGTH or len(parts) > MAX_TAG_DEPTH:
+        return set()  # not a real tag: ignoring it keeps expansion linear
     return {"/".join(parts[: i + 1]) for i in range(len(parts))}
 
 
