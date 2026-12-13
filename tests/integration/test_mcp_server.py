@@ -461,7 +461,7 @@ def test_an_ambiguous_vault_choice_is_reported_with_the_allowed_slugs(h):
 
 
 # --- independent review findings (stage 6) -----------------------------------------------------------------------
-@pytest.mark.parametrize("prefix", ["﻿", "﻿﻿", "﻿\r\n"])
+@pytest.mark.parametrize("prefix", ["\ufeff", "\ufeff\ufeff", "\ufeff\r\n"])
 def test_a_leading_bom_cannot_smuggle_frontmatter_past_the_publication_guard(h, prefix):
     t = h.token()
     body = prefix + "---\npublish: true\n---\n# Sneaky\n"
