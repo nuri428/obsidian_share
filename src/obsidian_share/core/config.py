@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_LENGTH = 32
@@ -33,6 +33,12 @@ class AppSettings(BaseSettings):
     vaults_root: Path | None = None
     vault_path: Path | None = None
     trusted_proxies: str = ""
+    # Requests per minute; 0 switches a limit off. Bursts are a quarter of the minute (at least 3).
+    rate_limit_public_per_minute: int = Field(default=240, ge=0, description="page views and graph API, per client address")
+    rate_limit_search_per_minute: int = Field(default=30, ge=0, description="/api/search, per client address")
+    rate_limit_mcp_read_per_minute: int = Field(default=120, ge=0, description="MCP read tools, per token")
+    rate_limit_mcp_write_per_minute: int = Field(default=30, ge=0, description="MCP write tools, per token")
+    rate_limit_mcp_ip_per_minute: int = Field(default=600, ge=0, description="all /mcp requests, per client address")
 
     @field_validator("setup_token", mode="before")
     @classmethod

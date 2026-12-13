@@ -23,9 +23,9 @@ MOJIBAKE = re.compile(r"[ÃÂ][\x80-\xbf]|ë[\x80-\xbf´¸]|ì[\x80-\xbf]|í[\x8
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None) -> None:
+    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None, **settings) -> None:
         self.tmp = tmp_path
-        self.con = Console(tmp_path)
+        self.con = Console(tmp_path, **settings)
         self.runner = make_runner(tmp_path)
         self.origin = make_origin(tmp_path, self.runner, seed or SEED)
         self.work = clone(tmp_path, self.runner, self.origin, "vaults/main")

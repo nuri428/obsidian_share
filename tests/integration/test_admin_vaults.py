@@ -21,12 +21,14 @@ PUBLIC = "---\npublish: true\n---\n"
 
 
 class Console:
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, **settings_overrides) -> None:
         self.tmp = tmp_path
         self.vaults_root = tmp_path / "vaults"
         self.vaults_root.mkdir(exist_ok=True)
         self.settings = AppSettings(
-            _env_file=None, secret_key=KEY, data_dir=tmp_path / "data", setup_token=TOKEN, vaults_root=self.vaults_root
+            _env_file=None, secret_key=KEY, data_dir=tmp_path / "data", setup_token=TOKEN, vaults_root=self.vaults_root,
+            **{"rate_limit_public_per_minute": 0, "rate_limit_search_per_minute": 0, "rate_limit_mcp_read_per_minute": 0,
+               "rate_limit_mcp_write_per_minute": 0, "rate_limit_mcp_ip_per_minute": 0, **settings_overrides},
         )
         self.app = create_production_app(
             self.settings, runner_factory=lambda _slug: make_runner(tmp_path), url_validator=lambda url: url, env={}

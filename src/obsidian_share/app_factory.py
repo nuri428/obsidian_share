@@ -12,6 +12,7 @@ from sqlalchemy import select
 from obsidian_share.admin.state import AdminState
 from obsidian_share.app import create_app
 from obsidian_share.core.config import AppSettings
+from obsidian_share.core.ratelimit import RateLimits
 from obsidian_share.db.mapping import row_to_config
 from obsidian_share.db.migrate import upgrade
 from obsidian_share.db.models import Vault
@@ -94,6 +95,7 @@ def create_production_app(
     bootstrap_from_environment(state)
     load_vaults(state)
     provider = RegistrySiteProvider(registry, state.site, multi_vault=state.site_store.multi_vault)
-    app = create_app(provider, lifespan_hooks=registry, admin=state)
-    mount_mcp(app, state, registry)
+    limits = RateLimits.from_settings(settings)
+    app = create_app(provider, lifespan_hooks=registry, admin=state, limits=limits)
+    mount_mcp(app, state, registry, limits)
     return app

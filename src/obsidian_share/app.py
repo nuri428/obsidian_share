@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,13 +12,15 @@ from typing import Protocol
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from obsidian_share.admin.state import AdminState
+from obsidian_share.core.ratelimit import RateLimits
 from obsidian_share.web.admin import build_admin_router
+from obsidian_share.web.admin.clientip import client_ip
 from obsidian_share.web.admin.deps import LoginRequired, PasswordChangeRequired
 from obsidian_share.web.public import create_public_router
 from obsidian_share.web.site import SiteProvider
@@ -38,6 +41,24 @@ SECURITY_HEADERS = {
 }
 
 
+def _bucket_for(path: str) -> str | None:
+    """Which budget a public request draws on. Static files, the health check, the console (its own
+    login throttle) and MCP (its own gate) are not counted here."""
+    if path == "/healthz" or path.startswith(("/static/", "/admin", "/mcp")):
+        return None
+    return "search" if path.endswith("/api/search") else "public"
+
+
+def _too_many(path: str, wait: float) -> Response:
+    retry = str(max(1, math.ceil(wait)))
+    if "/api/" in path:
+        return JSONResponse({"detail": "Too Many Requests"}, status_code=429, headers={"Retry-After": retry})
+    return PlainTextResponse(
+        f"요청이 너무 많습니다. {retry}초 후에 다시 시도하세요.\nToo many requests; retry in {retry} s.",
+        status_code=429, headers={"Retry-After": retry},
+    )
+
+
 class LifespanHooks(Protocol):
     """Anything with async start/stop, e.g. a VaultRegistry (starts/stops the sync loops)."""
 
@@ -51,6 +72,7 @@ def create_app(
     *,
     lifespan_hooks: LifespanHooks | None = None,
     admin: AdminState | None = None,
+    limits: RateLimits | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -68,6 +90,20 @@ def create_app(
     templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
     templates.env.filters["urlencode_path"] = lambda value: quote(str(value), safe="/")
     templates.env.filters["epoch_utc"] = lambda value: datetime.fromtimestamp(float(value), UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if limits is not None:
+
+        @app.middleware("http")
+        async def rate_limit(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+            bucket = _bucket_for(request.url.path)
+            if bucket is not None:
+                limiter = limits.search if bucket == "search" else limits.public
+                peer = request.client.host if request.client else None
+                address = client_ip(peer, request.headers.get("x-forwarded-for"), trusted=limits.trusted_proxies)
+                wait = limiter.acquire(address)
+                if wait > 0:
+                    return _too_many(request.url.path, wait)
+            return await call_next(request)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]

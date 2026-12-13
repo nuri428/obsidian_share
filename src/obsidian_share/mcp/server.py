@@ -8,13 +8,16 @@ Transport: Streamable HTTP, stateless + JSON responses, so every request is auth
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token
@@ -24,6 +27,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from obsidian_share.admin.audit import AuditService
 from obsidian_share.admin.state import AdminState
 from obsidian_share.admin.tokens import TokenInfo, TokenService
+from obsidian_share.core.ratelimit import RateLimits
 from obsidian_share.mcp.auth import TokenAuth, token_info_from
 from obsidian_share.mcp.notes import NoteWriteError
 from obsidian_share.mcp.service import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, McpError, NoteService
@@ -34,6 +38,7 @@ from obsidian_share.vault.index import MAX_NOTE_BYTES
 from obsidian_share.vault.paths import PathError
 from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.runtime import ReadOnlyVaultError
+from obsidian_share.web.admin.clientip import client_ip
 
 log = logging.getLogger(__name__)
 MCP_PATH = "/mcp"
@@ -94,11 +99,35 @@ async def _now(value: Callable[[], Any]) -> Any:
     return await asyncio.to_thread(value)
 
 
-def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService) -> FastMCP:
+def build_mcp(
+    tokens: TokenService, registry: VaultRegistry, audit: AuditService, limits: RateLimits | None = None
+) -> FastMCP:
     service = NoteService(registry, audit)
+    limits = limits or RateLimits.disabled()
+
+    def limited(kind: str) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+        """Charge one call to the calling token's read or write budget BEFORE the tool does any work."""
+        limiter = limits.mcp_write if kind == "write" else limits.mcp_read
+        rate = limits.mcp_write_rate if kind == "write" else limits.mcp_read_rate
+
+        def decorate(tool: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+            @functools.wraps(tool)
+            async def guarded(*args: Any, **kwargs: Any) -> Any:
+                wait = limiter.acquire(_caller().token_id)
+                if wait > 0:
+                    raise ToolError(
+                        f"Rate limit exceeded for this token ({rate} {kind} calls per minute). "
+                        f"Wait about {max(1, math.ceil(wait))} seconds before the next call and do not retry in a tight loop."
+                    )
+                return await tool(*args, **kwargs)
+
+            return guarded
+
+        return decorate
     mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, auth=TokenAuth(tokens), mask_error_details=True)
 
     @mcp.tool(name="obsidian_list_vaults", annotations=READ)
+    @limited("read")
     async def list_vaults() -> dict[str, Any]:
         """List the vaults this token can use.
 
@@ -106,6 +135,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.list_vaults(_caller())))
 
     @mcp.tool(name="obsidian_list_notes", annotations=READ)
+    @limited("read")
     async def list_notes(
         vault: Vault = None,
         folder: Annotated[str | None, Field(description="Only notes under this folder, e.g. 'projects'.")] = None,
@@ -120,6 +150,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.list_notes(_caller(), vault, folder, tag, visibility, limit, cursor)))
 
     @mcp.tool(name="obsidian_read_note", annotations=READ)
+    @limited("read")
     async def read_note(path: Path_, vault: Vault = None) -> dict[str, Any]:
         """Read one note.
 
@@ -128,6 +159,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.read_note(_caller(), vault, path)))
 
     @mcp.tool(name="obsidian_search_notes", annotations=READ)
+    @limited("read")
     async def search_notes(
         query: Annotated[str, Field(description="Text to find in titles, paths, tags and bodies.", min_length=1, max_length=200)],
         vault: Vault = None,
@@ -142,6 +174,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.search_notes(_caller(), vault, query, limit, tag, folder, visibility)))
 
     @mcp.tool(name="obsidian_get_links", annotations=READ)
+    @limited("read")
     async def get_links(
         path: Path_, vault: Vault = None,
         depth: Annotated[int, Field(ge=1, le=3, description="How many link hops around the note (1-3).")] = 1,
@@ -152,6 +185,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.get_links(_caller(), vault, path, depth)))
 
     @mcp.tool(name="obsidian_vault_status", annotations=READ)
+    @limited("read")
     async def vault_status(vault: Vault = None) -> dict[str, Any]:
         """Sync state of a vault.
 
@@ -159,6 +193,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
 
     @mcp.tool(name="obsidian_create_note", annotations=WRITE)
+    @limited("write")
     async def create_note(
         path: Path_,
         content: Annotated[str, Field(description="Full Markdown, optionally starting with YAML frontmatter.")],
@@ -170,6 +205,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(service.create_note(_caller(), vault, path, content, confirm_public))
 
     @mcp.tool(name="obsidian_update_note", annotations=WRITE)
+    @limited("write")
     async def update_note(
         path: Path_,
         content: Annotated[str, Field(description="The complete new Markdown for the note (replaces the old content).")],
@@ -182,6 +218,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(service.update_note(_caller(), vault, path, content, expected_sha, confirm_public))
 
     @mcp.tool(name="obsidian_append_to_note", annotations=WRITE)
+    @limited("write")
     async def append_to_note(
         path: Path_,
         text: Annotated[str, Field(description="Markdown to append.")],
@@ -196,6 +233,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(service.append_to_note(_caller(), vault, path, text, heading, expected_sha, confirm_public))
 
     @mcp.tool(name="obsidian_set_visibility", annotations=WRITE)
+    @limited("write")
     async def set_visibility(
         path: Path_,
         public: Annotated[bool, Field(description="true: publish on the open website; false: hide it.")],
@@ -206,6 +244,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(service.set_visibility(_caller(), vault, path, public, confirm_public))
 
     @mcp.tool(name="obsidian_move_note", annotations=WRITE)
+    @limited("write")
     async def move_note(
         src: Path_, dst: Path_, vault: Vault = None,
         update_links: Annotated[bool, Field(description="Rewrite [[wikilinks]] in other notes that point to this note.")] = True,
@@ -217,6 +256,7 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
         return await _guard(service.move_note(_caller(), vault, src, dst, update_links, confirm_public))
 
     @mcp.tool(name="obsidian_delete_note", annotations=DESTRUCTIVE)
+    @limited("write")
     async def delete_note(
         path: Path_, vault: Vault = None,
         expected_sha: Annotated[str | None, Field(description="Optional: refuse if the note changed since this sha.")] = None,
@@ -230,20 +270,30 @@ def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService
 
 
 class _McpGate:
-    """Route /mcp (and /mcp/) straight to the MCP app, ahead of the website's routing."""
+    """Route /mcp (and /mcp/) straight to the MCP app, ahead of the website's routing, after charging the
+    caller's ADDRESS: a flood of garbage tokens must not reach the token lookup (a database query each)."""
 
-    def __init__(self, app: ASGIApp, mcp_app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, mcp_app: ASGIApp, limits: RateLimits | None = None) -> None:
         self.app, self.mcp_app = app, mcp_app
+        self.limits = limits or RateLimits.disabled()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["path"] in (MCP_PATH, MCP_PATH + "/"):
+            headers = dict(scope.get("headers") or [])
+            peer = scope["client"][0] if scope.get("client") else None
+            address = client_ip(peer, headers.get(b"x-forwarded-for", b"").decode("latin-1"), trusted=self.limits.trusted_proxies)
+            if (wait := self.limits.mcp_ip.acquire(address)) > 0:
+                retry = str(max(1, math.ceil(wait)))
+                response = JSONResponse({"detail": "Too Many Requests"}, status_code=429, headers={"Retry-After": retry})
+                await response(scope, receive, send)
+                return
             await self.mcp_app({**scope, "path": MCP_PATH, "raw_path": MCP_PATH.encode()}, receive, send)
             return
         await self.app(scope, receive, send)
 
 
-def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry) -> None:
-    mcp = build_mcp(state.tokens, registry, state.audit)
+def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry, limits: RateLimits | None = None) -> None:
+    mcp = build_mcp(state.tokens, registry, state.audit, limits)
     base = urlsplit(state.settings.base_url)
     mcp_app = mcp.http_app(
         path=MCP_PATH, json_response=True, stateless_http=True, host_origin_protection=True,
@@ -258,4 +308,4 @@ def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry) -> None:
             yield
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(_McpGate, mcp_app=mcp_app)
+    app.add_middleware(_McpGate, mcp_app=mcp_app, limits=limits)
