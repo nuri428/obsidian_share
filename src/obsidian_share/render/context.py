@@ -28,4 +28,6 @@ def context_for(
         note_url=lambda path: f"{url_prefix}/n/{quote(path.removesuffix('.md'), safe='/')}",
         asset_url=lambda path: f"{url_prefix}/assets/{quote(path, safe='/')}",
         max_embed_depth=max_embed_depth,
+        resolve_relative_note=lambda source, path: index.resolve_relative(source, path, public_only=public_only),
+        resolve_relative_asset=index.resolve_relative_asset,
     )

@@ -13,6 +13,8 @@ from typing import Any
 
 import yaml
 
+from obsidian_share.vault.links import MD_LINK, parse_target
+
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
 _WIKILINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]")
@@ -49,6 +51,7 @@ class WikiLink:
     alias: str | None = None
     heading: str | None = None
     embed: bool = False
+    relative: bool = False  # a standard [text](path.md) link: ``target`` is a path, not a name (vault/links.py)
 
 
 @dataclass(frozen=True)
@@ -251,7 +254,7 @@ def _strip_comments(text: str) -> tuple[str, str]:
 
 
 def _extract_links(body: str) -> tuple[WikiLink, ...]:
-    return tuple(
+    links = [
         WikiLink(
             target=m.group(2).strip(),
             alias=(m.group(4) or "").strip() or None,
@@ -259,7 +262,18 @@ def _extract_links(body: str) -> tuple[WikiLink, ...]:
             embed=m.group(1) == "!",
         )
         for m in _WIKILINK.finditer(body)
-    )
+    ]
+    for m in MD_LINK.finditer(body):
+        target = parse_target(m.group(3))
+        if target is None:
+            continue
+        image = m.group(1) == "!"
+        if not image and not target.path.lower().endswith(".md"):
+            continue  # a link to a PDF, a zip...: not a note
+        links.append(
+            WikiLink(target=target.path, alias=m.group(2).strip() or None, heading=target.fragment, embed=image, relative=True)
+        )
+    return tuple(links)
 
 
 def _extract_tags(body: str, fm: dict[str, Any]) -> frozenset[str]:

@@ -26,7 +26,8 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
-from obsidian_share.vault.parser import ParsedNote, parse_note
+from obsidian_share.vault.links import Target, candidates
+from obsidian_share.vault.parser import ParsedNote, WikiLink, parse_note
 from obsidian_share.vault.paths import PathError, ensure_note_path
 from obsidian_share.vault.snippet import make_snippet
 from obsidian_share.vault.visibility import PublishRules, Visibility, evaluate, glob_match
@@ -209,6 +210,59 @@ class IndexSnapshot:
                     return picked
         return exact
 
+    def resolve_relative(self, source: str, path: str, *, public_only: bool = False) -> str | None:
+        """Resolve a standard ``[text](path.md)`` link written in ``source`` (see vault/links.py)."""
+        by_path = self._tables().by_path
+        for candidate in candidates(source, Target(path)):
+            found = by_path.get(candidate.lower())
+            if found and (not public_only or self._is_public(found)):
+                return found
+        return None
+
+    def _asset_paths(self) -> dict[str, str]:
+        return self._cached("asset-paths", lambda: {a.lower(): a for a in self.assets})
+
+    def resolve_relative_asset(self, source: str, path: str) -> str | None:
+        by_lower = self._asset_paths()
+        for candidate in candidates(source, Target(path)):
+            found = by_lower.get(candidate.lower())
+            if found:
+                return found
+        return None
+
+    def canonical_note(self, path: str) -> str | None:
+        """The stored spelling of an existing note path (case-insensitive), else None."""
+        return self._tables().by_path.get(unicodedata.normalize("NFC", path).lower())
+
+    def canonical_asset(self, path: str) -> str | None:
+        return self._asset_paths().get(unicodedata.normalize("NFC", path).lower())
+
+    def _embeds_an_asset(self, source: str, link: WikiLink) -> bool:
+        """An embed that points at an existing attachment is not a (broken) note link."""
+        if not link.embed:
+            return False
+        found = self.resolve_relative_asset(source, link.target) if link.relative else self.resolve_asset(link.target)
+        return found is not None
+
+    def unresolved(self, path: str) -> list[str]:
+        """Targets of links in ``path`` that lead nowhere: neither a note nor (for embeds) an attachment."""
+        rec = self.notes.get(path)
+        if rec is None:
+            return []
+        return sorted(
+            {
+                link.target
+                for link in rec.parsed.links
+                if self.resolve_from(path, link) is None and not self._embeds_an_asset(path, link)
+            }
+        )
+
+    def resolve_from(self, source: str, link: WikiLink, *, public_only: bool = False) -> str | None:
+        """Resolve a link found in the note ``source``: by name for [[wikilinks]], by path for [](links)."""
+        if link.relative:
+            return self.resolve_relative(source, link.target, public_only=public_only)
+        return self.resolve_link(link.target, public_only=public_only)
+
     def _link_maps(
         self, public_only: bool
     ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
@@ -218,7 +272,7 @@ class IndexSnapshot:
             for path in sorted(self.notes):
                 seen: dict[str, None] = {}
                 for link in self.notes[path].parsed.links:
-                    resolved = self.resolve_link(link.target, public_only=public_only)
+                    resolved = self.resolve_from(path, link, public_only=public_only)
                     if resolved and resolved != path:
                         seen.setdefault(resolved)
                 out[path] = tuple(seen)
@@ -257,7 +311,11 @@ class IndexSnapshot:
             found: set[str] = set()
             for rec in self.records(public_only=True):
                 for link in rec.parsed.links:
-                    asset = self.resolve_asset(link.target) if link.embed else None
+                    asset = None
+                    if link.embed:
+                        asset = (
+                            self.resolve_relative_asset(rec.path, link.target) if link.relative else self.resolve_asset(link.target)
+                        )
                     if asset and not any(glob_match(p, asset) for p in self.rules.exclude_globs):
                         found.add(asset)
             return frozenset(found)
@@ -290,8 +348,10 @@ class IndexSnapshot:
             )
             targets: set[str] = set()
             for link in rec.parsed.links:
-                resolved = self.resolve_link(link.target, public_only=public_only)
+                resolved = self.resolve_from(rec.path, link, public_only=public_only)
                 if resolved is None:
+                    if self._embeds_an_asset(rec.path, link):
+                        continue
                     if not public_only:
                         ghost_id = f"ghost:{link.target.lower()}"
                         ghosts[ghost_id] = link.target
@@ -552,6 +612,18 @@ class VaultIndex:
 
     def resolve_link(self, target: str, *, public_only: bool = False) -> str | None:
         return self._snapshot.resolve_link(target, public_only=public_only)
+
+    def resolve_from(self, source: str, link: WikiLink, *, public_only: bool = False) -> str | None:
+        return self._snapshot.resolve_from(source, link, public_only=public_only)
+
+    def resolve_relative(self, source: str, path: str, *, public_only: bool = False) -> str | None:
+        return self._snapshot.resolve_relative(source, path, public_only=public_only)
+
+    def resolve_relative_asset(self, source: str, path: str) -> str | None:
+        return self._snapshot.resolve_relative_asset(source, path)
+
+    def unresolved(self, path: str) -> list[str]:
+        return self._snapshot.unresolved(path)
 
     def resolve_asset(self, name: str) -> str | None:
         return self._snapshot.resolve_asset(name)

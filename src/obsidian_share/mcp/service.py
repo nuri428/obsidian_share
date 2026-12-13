@@ -27,6 +27,7 @@ from obsidian_share.mcp.notes import (
     atomic_write,
     encode_like,
     read_for_edit,
+    rewrite_markdown_links,
     rewrite_wikilinks,
     set_frontmatter_flag,
 )
@@ -199,7 +200,7 @@ class NoteService:
             "frontmatter": _jsonable(rec.parsed.frontmatter), "tags": sorted(rec.parsed.tags),
             "visibility": _vis(rec), "size": rec.size, "modified": datetime.fromtimestamp(rec.mtime).astimezone().isoformat(),
             "outlinks": snap.outlinks(rel), "backlinks": snap.backlinks(rel, public_only=False),
-            "unresolved_links": sorted({l.target for l in rec.parsed.links if snap.resolve_link(l.target) is None}),
+            "unresolved_links": snap.unresolved(rel),
         }
 
     def search_notes(
@@ -452,9 +453,17 @@ class NoteService:
         def resolves(raw: str) -> str | None:
             return snap.resolve_link(raw, public_only=False)
 
+        def exists(path: str) -> str | None:
+            return snap.canonical_note(path) or snap.canonical_asset(path)
+
+        def fix_links(text: str, *, old: str, new: str) -> str:
+            """[[wikilinks]] by name, then standard [text](path) links by path, for a note moving old -> new."""
+            by_name = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
+            return rewrite_markdown_links(by_name, old_path=old, new_path=new, moved={src_rel: dst_rel}, exists=exists)
+
         def would_change(linker: str) -> bool:
             rec = snap.get(linker)
-            return rec is not None and rewrite_wikilinks(rec.text, source=src_rel, resolves=resolves, new_target=new_target) != rec.text
+            return rec is not None and fix_links(rec.text, old=linker, new=linker) != rec.text
 
         def plan() -> tuple[list[str], set[str]]:
             edits = [p for p in candidates if would_change(p)]
@@ -479,7 +488,7 @@ class NoteService:
                 raise NoteWriteError(f"Uncommitted changes appeared in {', '.join(sorted(late))}; commit or discard them first, then retry.")
             for linker in linkers:
                 read, text = read_for_edit(runtime.root, linker)
-                updated = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
+                updated = fix_links(text, old=linker, new=linker)
                 if updated != text:
                     plan.append((linker, read.data, encode_like(read.data, updated)))
             dst_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -489,6 +498,11 @@ class NoteService:
                 dst_abs.rename(src_abs)
 
             journal.add(undo_rename)
+            # the moved note's own relative links must keep pointing at the same files from its new folder
+            own = rewrite_markdown_links(src_text, old_path=src_rel, new_path=dst_rel, moved={src_rel: dst_rel}, exists=exists)
+            if own != src_text:
+                self._remember(journal, runtime, dst_rel, src_read.data)
+                atomic_write(runtime.root, dst_rel, encode_like(src_read.data, own))
             for linker, before, after in plan:
                 self._remember(journal, runtime, linker, before)
                 atomic_write(runtime.root, linker, after)

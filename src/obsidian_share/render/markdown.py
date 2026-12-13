@@ -27,6 +27,8 @@ from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
+from obsidian_share.vault.links import parse_target
+
 # ---- resource limits: notes come from any git collaborator and pages are rendered for anonymous visitors
 MAX_RENDER_CHARS = 100_000         # a longer note is not rendered on the web (markdown-it/nh3 turn superlinear)
 MAX_EMBED_TOTAL_CHARS = 200_000    # all transcluded text of one page, together
@@ -57,6 +59,9 @@ class RenderContext:
     asset_url: Callable[[str], str] = default_asset_url
     max_embed_depth: int = 1
     max_embeds: int = 20
+    # standard [text](path.md) links and ![alt](pic.png) images: (note the link is written in, target path)
+    resolve_relative_note: Callable[[str, str], str | None] = lambda source, path: None
+    resolve_relative_asset: Callable[[str, str], str | None] = lambda source, path: None
 
 
 @dataclass(frozen=True)
@@ -159,7 +164,7 @@ def _embed_html(target: str, env: dict[str, Any]) -> str:
     budget.remaining -= 1
     budget.embed_chars -= len(text)
     inner = _render(
-        text, ctx, depth=env["depth"] + 1, seen=env["seen"] | {path}, budget=budget
+        text, ctx, depth=env["depth"] + 1, seen=env["seen"] | {path}, budget=budget, current=path
     ).html
     title = html.escape(path.rsplit("/", 1)[-1].removesuffix(".md"))
     link = html.escape(ctx.note_url(path))
@@ -206,6 +211,58 @@ def _highlight(code: str, lang: str, budget: _Budget) -> str | None:
         return None
     budget.highlight_chars -= len(code)
     return pygments_highlight(code, lexer, HtmlFormatter(nowrap=True))
+
+
+def _standard_links_rule(state: StateCore) -> None:
+    """Point ``[text](path.md)`` links and ``![alt](pic.png)`` images at the site, in ONE pass over the tokens.
+
+    A link to a note the reader may not see (private, or simply missing) becomes the bare link text in a
+    ``broken`` span: exactly what a [[wikilink]] to such a note renders as, so the page never reveals
+    which private notes exist. External URLs, anchors and other files are left alone.
+    """
+    env = state.env
+    ctx: RenderContext = env["ctx"]
+    current: str = env.get("current") or ""
+    for block in state.tokens:
+        if block.type != "inline" or not block.children:
+            continue
+        open_links: list[int] = []
+        for index, token in enumerate(block.children):
+            if token.type == "link_open":
+                open_links.append(index)
+            elif token.type == "link_close" and open_links:
+                opener = block.children[open_links.pop()]
+                _retarget_link(ctx, current, opener, token)
+            elif token.type == "image":
+                _retarget_image(ctx, current, token)
+
+
+def _retarget_link(ctx: RenderContext, current: str, opener: Token, closer: Token) -> None:
+    href = opener.attrGet("href")
+    target = parse_target(href) if isinstance(href, str) else None
+    if target is None or not target.path.lower().endswith(".md"):
+        return
+    path = ctx.resolve_relative_note(current, target.path)
+    if path is None or not _visible(ctx, path):
+        for token, content in ((opener, '<span class="wikilink broken">'), (closer, "</span>")):
+            token.type, token.tag, token.content, token.attrs = "html_inline", "", content, {}
+        return
+    anchor = f"#{slugify(target.fragment)}" if target.fragment else ""
+    opener.attrs = {"href": ctx.note_url(path) + anchor, "class": "wikilink"}
+
+
+def _retarget_image(ctx: RenderContext, current: str, token: Token) -> None:
+    src = token.attrGet("src")
+    target = parse_target(src) if isinstance(src, str) else None
+    if target is None:
+        return  # an external image: allowed by the page's content security policy, not ours to rewrite
+    asset = ctx.resolve_relative_asset(current, target.path)
+    if asset is None:
+        token.type, token.tag, token.attrs, token.children = "text", "", {}, None  # keep only the alt text
+        return
+    token.attrs = {
+        "src": ctx.asset_url(asset), "alt": token.content, "class": "embed-img", "loading": "lazy",
+    }
 
 
 _TODO = re.compile(r"\[[ xX]][ \t\n\v\f\r]+")
@@ -300,6 +357,7 @@ def _build_parser() -> MarkdownIt:
     md.enable(["table", "strikethrough"])
     md.use(footnote_plugin).use(dollarmath_plugin)
     md.core.ruler.after("inline", "tasklists", _tasklist_rule)
+    md.core.ruler.after("inline", "standard-links", _standard_links_rule)
     md.inline.ruler.before("link", "wikilink", _wikilink_rule)
     md.block.ruler.before("paragraph", "note_embed", _note_embed_rule, {"alt": ["paragraph"]})
 
@@ -322,11 +380,11 @@ _PARSER = _build_parser()
 
 
 def _render(
-    text: str, ctx: RenderContext, *, depth: int, seen: frozenset[str], budget: _Budget
+    text: str, ctx: RenderContext, *, depth: int, seen: frozenset[str], budget: _Budget, current: str | None = None
 ) -> RenderResult:
     if len(text) > MAX_RENDER_CHARS:
         return RenderResult(html=LIMIT_NOTICE, toc=())
-    env: dict[str, Any] = {"ctx": ctx, "depth": depth, "seen": seen, "budget": budget}
+    env: dict[str, Any] = {"ctx": ctx, "depth": depth, "seen": seen, "budget": budget, "current": current}
     tokens = _PARSER.parse(text, env)
     toc = _assign_heading_ids(tokens, enabled=depth == 0)
     raw = _PARSER.renderer.render(tokens, _PARSER.options, env)
@@ -339,4 +397,4 @@ def render_markdown(
     text: str, ctx: RenderContext, *, current_path: str | None = None
 ) -> RenderResult:
     seen = frozenset({current_path}) if current_path else frozenset()
-    return _render(text, ctx, depth=0, seen=seen, budget=_Budget(ctx.max_embeds))
+    return _render(text, ctx, depth=0, seen=seen, budget=_Budget(ctx.max_embeds), current=current_path)

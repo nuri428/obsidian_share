@@ -13,11 +13,13 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 from obsidian_share.vault.index import MAX_NOTE_BYTES
+from obsidian_share.vault.links import MD_LINK, candidates, parse_target, relative_href
 from obsidian_share.vault.parser import heading_title
 from obsidian_share.vault.paths import PathError, resolve_in_vault
 from obsidian_share.vault.walk import read_regular_file
@@ -164,6 +166,59 @@ def append_text(text: str, addition: str, heading: str | None = None, *, list_he
         raise NoteWriteError(f"Heading not found: {heading!r}.")
     existing = ", ".join(repr(title) for _, _, title in headings[:20]) or "none"
     raise NoteWriteError(f"Heading not found: {heading!r}. Headings in this note: {existing}.")
+
+
+# ---- standard markdown links ----------------------------------------------------------------------
+def rewrite_markdown_links(
+    text: str,
+    *,
+    old_path: str,
+    new_path: str,
+    moved: Mapping[str, str],
+    exists: Callable[[str], str | None],
+) -> str:
+    """Keep ``[text](path.md)`` links and ``![alt](pic.png)`` images pointing at the same files after a move.
+
+    ``old_path``/``new_path`` is where the note holding the links lived and now lives (equal for a note that
+    merely LINKS to the moved one); ``moved`` maps old to new vault paths of the files being moved;
+    ``exists`` returns the stored spelling of an existing note or attachment, else None. Only links that
+    resolved before are touched. Links inside code are left alone.
+    """
+    if "](" not in text:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        target = parse_target(match.group(3))
+        if target is None or (match.group(1) != "!" and not target.path.lower().endswith(".md")):
+            return match.group(0)
+        resolved = next((found for c in candidates(old_path, target) if (found := exists(c))), None)
+        if resolved is None:
+            return match.group(0)
+        final = moved.get(resolved, resolved)
+        if final == resolved and new_path == old_path:
+            return match.group(0)
+        href = "/" + final if target.rooted else relative_href(new_path, final)
+        if href == target.path:
+            return match.group(0)
+        raw = match.group(3).strip()
+        bracketed = raw.startswith("<") and raw.endswith(">")
+        inner = raw[1:-1] if bracketed else raw
+        fragment = inner.partition("#")[2]
+        if "%" in inner:
+            written = quote(href, safe="/")
+        elif bracketed:
+            written = href
+        else:
+            written = href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        written += f"#{fragment}" if fragment else ""
+        if bracketed:
+            written = f"<{written}>"
+        start = match.start(3) - match.start(0)
+        end = match.end(3) - match.start(0)
+        return match.group(0)[:start] + written + match.group(0)[end:]
+
+    parts = _CODE.split(text)
+    return "".join(part if index % 2 else MD_LINK.sub(replace, part) for index, part in enumerate(parts))
 
 
 # ---- links ----------------------------------------------------------------------------------------
