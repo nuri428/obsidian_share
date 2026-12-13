@@ -29,32 +29,66 @@ from obsidian_share.web.viewmodels import TreeNode, display_tags, note_meta, pub
 APP_VERSION = "1"
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 RENDER_CACHE_SIZE = 256
+RENDER_CACHE_BYTES = 32 * 1024 * 1024
 TREE_CACHE_SIZE = 16
 ASSET_MAX_BYTES = 25 * 1024 * 1024
 
 
 
 class _LruCache[T]:
-    """Small thread-safe LRU. The factory runs outside the lock (a duplicate computation is
-    harmless because every cached value is derived from one immutable snapshot)."""
+    """Thread-safe LRU bounded by entry count AND total weight, with single flight: concurrent misses
+    for one key wait for the first computation instead of each burning CPU on the same render."""
 
-    def __init__(self, size: int) -> None:
+    def __init__(
+        self, size: int, *, max_weight: int | None = None, weigher: Callable[[T], int] = lambda _v: 1
+    ) -> None:
         self._size = size
+        self._max_weight = max_weight
+        self._weigher = weigher
         self._lock = threading.Lock()
-        self._items: OrderedDict[tuple[Any, ...], T] = OrderedDict()
+        self._items: OrderedDict[tuple[Any, ...], tuple[T, int]] = OrderedDict()
+        self._weight = 0
+        self._flights: dict[tuple[Any, ...], threading.Lock] = {}
+
+    def peek(self, key: tuple[Any, ...]) -> T | None:
+        with self._lock:
+            hit = self._items.get(key)
+            return hit[0] if hit else None
+
+    def _lookup(self, key: tuple[Any, ...]) -> tuple[T] | None:
+        if key in self._items:
+            self._items.move_to_end(key)
+            return (self._items[key][0],)
+        return None
 
     def get_or_create(self, key: tuple[Any, ...], factory: Callable[[], T]) -> T:
         with self._lock:
-            if key in self._items:
+            if (hit := self._lookup(key)) is not None:
+                return hit[0]
+            flight = self._flights.setdefault(key, threading.Lock())
+        with flight:
+            with self._lock:
+                if (hit := self._lookup(key)) is not None:
+                    return hit[0]
+            try:
+                value = factory()
+            except BaseException:
+                with self._lock:
+                    self._flights.pop(key, None)
+                raise
+            weight = self._weigher(value)
+            with self._lock:
+                self._items[key] = (value, weight)
+                self._weight += weight
                 self._items.move_to_end(key)
-                return self._items[key]
-        value = factory()
-        with self._lock:
-            self._items[key] = value
-            self._items.move_to_end(key)
-            while len(self._items) > self._size:
-                self._items.popitem(last=False)
-        return value
+                while len(self._items) > 1 and (
+                    len(self._items) > self._size
+                    or (self._max_weight is not None and self._weight > self._max_weight)
+                ):
+                    _, (_old, old_weight) = self._items.popitem(last=False)
+                    self._weight -= old_weight
+                self._flights.pop(key, None)
+            return value
 
 
 @dataclass(frozen=True)
@@ -107,7 +141,7 @@ def _etag_matches(request: Request, etag: str) -> bool:
 
 def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> APIRouter:
     router = APIRouter()
-    renders: _LruCache[RenderResult] = _LruCache(RENDER_CACHE_SIZE)
+    renders: _LruCache[RenderResult] = _LruCache(RENDER_CACHE_SIZE, max_weight=RENDER_CACHE_BYTES, weigher=lambda r: len(r.html))
     trees: _LruCache[TreeNode] = _LruCache(TREE_CACHE_SIZE)
 
     def scope_of(request: Request) -> _Scope:

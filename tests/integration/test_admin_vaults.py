@@ -261,7 +261,7 @@ def test_rules_apply_to_the_public_site_immediately_without_rebuilding(con):
     runtime = con.registry.get("main")
     index, snapshot = runtime.index, runtime.index.snapshot()
     assert con.anon.get("/n/Shared").status_code == 404
-    res = con.post(con.operator(), "/admin/vaults/main/rules", {**RULES, "public_tags": "public, shared"})
+    res = con.post(con.admin, "/admin/vaults/main/rules", {**RULES, "public_tags": "public, shared"})
     assert res.status_code == 303
     assert con.anon.get("/n/Shared").status_code == 200
     assert runtime.index is index and runtime.index.snapshot() is not snapshot
@@ -494,3 +494,24 @@ def test_vault_path_from_the_environment_is_registered_on_first_start(tmp_path):
     again = create_production_app(settings, runner_factory=lambda _s: make_runner(tmp_path), url_validator=lambda u: u, env={})
     with again.state.admin.sessions() as s:
         assert len(list(s.scalars(select(Vault)))) == 1, "not registered twice"
+
+
+
+def test_an_operator_cannot_widen_publication_or_disable_the_delete_guard_over_http(con):
+    con.create("main", path=con.make_vault_dir("main", NOTES))
+    ops = con.operator()
+    before = (con.rows()[0].include_globs, con.rows()[0].public_tags, con.rows()[0].private_tags)
+    for change in ({"include_globs": "**"}, {"public_tags": "public, shared"}, {"private_tags": ""}, {"exclude_globs": ""}):
+        res = con.post(ops, "/admin/vaults/main/rules", {**RULES, **change})
+        assert res.status_code == 400 and "관리자" in res.text, change
+    assert (con.rows()[0].include_globs, con.rows()[0].public_tags, con.rows()[0].private_tags) == before
+    assert con.anon.get("/n/Shared").status_code == 404
+    stricter = con.post(ops, "/admin/vaults/main/rules", {**RULES, "private_tags": "private, draft, wip"})
+    assert stricter.status_code == 303 and "wip" in con.rows()[0].private_tags
+
+    guard = con.rows()[0].max_delete_ratio
+    res = con.post(ops, "/admin/vaults/main/sync-settings", {**SYNC, "max_delete_ratio": "1.0", "min_files_for_delete_guard": "10000"})
+    assert res.status_code == 400 and "관리자" in res.text and con.rows()[0].max_delete_ratio == guard
+    assert con.post(ops, "/admin/vaults/main/sync-settings", {**SYNC, "pull_interval": "120"}).status_code == 303
+    assert con.post(con.admin, "/admin/vaults/main/sync-settings", {**SYNC, "max_delete_ratio": "1.0"}).status_code == 303
+    assert con.rows()[0].max_delete_ratio == 1.0

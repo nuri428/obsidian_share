@@ -7,6 +7,7 @@ Transport: Streamable HTTP, stateless + JSON responses, so every request is auth
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -88,7 +89,9 @@ async def _guard[T](call: Awaitable[T]) -> T:
 
 
 async def _now(value: Callable[[], Any]) -> Any:
-    return value()
+    """Run a synchronous read in a worker thread: index scans, link maps and snippet building are
+    O(vault size) and must never run on the event loop that also serves the public site."""
+    return await asyncio.to_thread(value)
 
 
 def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService) -> FastMCP:

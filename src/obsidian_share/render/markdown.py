@@ -17,14 +17,23 @@ from urllib.parse import quote
 
 import nh3
 from markdown_it import MarkdownIt
+from markdown_it.common.utils import escapeHtml  # noqa: F401 - re-exported for plugins
+from markdown_it.rules_core import StateCore
 from markdown_it.token import Token
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
-from mdit_py_plugins.tasklists import tasklists_plugin
 from pygments import highlight as pygments_highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
+
+# ---- resource limits: notes come from any git collaborator and pages are rendered for anonymous visitors
+MAX_RENDER_CHARS = 100_000         # a longer note is not rendered on the web (markdown-it/nh3 turn superlinear)
+MAX_EMBED_TOTAL_CHARS = 200_000    # all transcluded text of one page, together
+MAX_OUTPUT_CHARS = 1_000_000       # rendered HTML before sanitising (footnote back-references amplify)
+MAX_HIGHLIGHT_CHARS = 2_000        # one fence: Pygments lexers can be quadratic
+MAX_HIGHLIGHT_TOTAL = 8_000        # all fences of one page
+LIMIT_NOTICE = '<p class="render-limit">이 노트는 너무 커서 웹에서 표시하지 않습니다.</p>'
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
 
@@ -82,6 +91,8 @@ class _Budget:
     """Caps how many notes one document may transclude (bounds fan-out, not just depth)."""
 
     remaining: int
+    embed_chars: int = MAX_EMBED_TOTAL_CHARS
+    highlight_chars: int = MAX_HIGHLIGHT_TOTAL
 
 
 # ---- wikilinks / embeds ----------------------------------------------------------------
@@ -140,9 +151,12 @@ def _embed_html(target: str, env: dict[str, Any]) -> str:
         or path in env["seen"]
         or budget.remaining <= 0
         or (text := ctx.read_note(path)) is None
+        or len(text) > MAX_RENDER_CHARS
+        or len(text) > budget.embed_chars
     ):
         return placeholder
     budget.remaining -= 1
+    budget.embed_chars -= len(text)
     inner = _render(
         text, ctx, depth=env["depth"] + 1, seen=env["seen"] | {path}, budget=budget
     ).html
@@ -180,12 +194,53 @@ def _callout_sub(match: re.Match[str]) -> str:
     return head + ("<p>" if match.group(3) == "\n" else "")
 
 
-def _highlight(code: str, lang: str, _attrs: str) -> str:
+def _highlight(code: str, lang: str, budget: _Budget) -> str | None:
+    """Highlighted HTML, or None to render plain. The NOTE chooses the lexer and some lexers are
+    quadratic, so only short fences are highlighted and only up to a per-page budget."""
+    if len(code) > MAX_HIGHLIGHT_CHARS or len(code) > budget.highlight_chars:
+        return None
     try:
         lexer = get_lexer_by_name(lang)
     except ClassNotFound:
-        return ""
+        return None
+    budget.highlight_chars -= len(code)
     return pygments_highlight(code, lexer, HtmlFormatter(nowrap=True))
+
+
+_TODO = re.compile(r"\[[ xX]][ \t\n\v\f\r]+")
+
+
+def _tasklist_rule(state: StateCore) -> None:
+    """GitHub-style task lists in ONE pass (the packaged plugin scans backwards per item: quadratic)."""
+    tokens = state.tokens
+    open_lists: list[int] = []
+    for index, token in enumerate(tokens):
+        kind = token.type
+        if kind in ("bullet_list_open", "ordered_list_open"):
+            open_lists.append(index)
+        elif kind in ("bullet_list_close", "ordered_list_close"):
+            if open_lists:
+                open_lists.pop()
+        elif (
+            kind == "inline"
+            and index >= 2
+            and tokens[index - 1].type == "paragraph_open"
+            and tokens[index - 2].type == "list_item_open"
+            and token.children
+            and _TODO.match(token.content)
+        ):
+            checked = token.content[1] in "xX"
+            checkbox = Token("html_inline", "", 0)
+            checkbox.content = (
+                '<input class="task-list-item-checkbox"' + (' checked="checked"' if checked else "")
+                + ' disabled="disabled" type="checkbox">'
+            )
+            token.children.insert(0, checkbox)
+            token.children[1].content = token.children[1].content[3:]
+            token.content = token.content[3:]
+            tokens[index - 2].attrSet("class", "task-list-item")
+            if open_lists:
+                tokens[open_lists[-1]].attrSet("class", "contains-task-list")
 
 
 def _inline_text(token: Token) -> str:
@@ -240,9 +295,10 @@ def sanitize(raw_html: str) -> str:
 
 # ---- entry point ------------------------------------------------------------------------
 def _build_parser() -> MarkdownIt:
-    md = MarkdownIt("commonmark", {"html": False, "highlight": _highlight})
+    md = MarkdownIt("commonmark", {"html": False})
     md.enable(["table", "strikethrough"])
-    md.use(footnote_plugin).use(tasklists_plugin).use(dollarmath_plugin)
+    md.use(footnote_plugin).use(dollarmath_plugin)
+    md.core.ruler.after("inline", "tasklists", _tasklist_rule)
     md.inline.ruler.before("link", "wikilink", _wikilink_rule)
     md.block.ruler.before("paragraph", "note_embed", _note_embed_rule, {"alt": ["paragraph"]})
 
@@ -252,6 +308,8 @@ def _build_parser() -> MarkdownIt:
         info = tokens[idx].info.strip().split(" ")[0]
         if info == "mermaid":
             return f'<pre class="mermaid">{html.escape(tokens[idx].content)}</pre>\n'
+        if info and (marked := _highlight(tokens[idx].content, info, env["budget"])) is not None:
+            return f'<pre><code class="language-{html.escape(info)}">{marked}</code></pre>\n'
         return default_fence(tokens, idx, options, env)
 
     md.renderer.rules["fence"] = fence
@@ -264,10 +322,14 @@ _PARSER = _build_parser()
 def _render(
     text: str, ctx: RenderContext, *, depth: int, seen: frozenset[str], budget: _Budget
 ) -> RenderResult:
+    if len(text) > MAX_RENDER_CHARS:
+        return RenderResult(html=LIMIT_NOTICE, toc=())
     env: dict[str, Any] = {"ctx": ctx, "depth": depth, "seen": seen, "budget": budget}
     tokens = _PARSER.parse(text, env)
     toc = _assign_heading_ids(tokens, enabled=depth == 0)
     raw = _PARSER.renderer.render(tokens, _PARSER.options, env)
+    if len(raw) > MAX_OUTPUT_CHARS:
+        return RenderResult(html=LIMIT_NOTICE, toc=())
     return RenderResult(html=sanitize(_CALLOUT.sub(_callout_sub, raw)), toc=toc)
 
 

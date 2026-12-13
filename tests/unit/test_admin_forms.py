@@ -46,7 +46,7 @@ CURRENT = PublishRules()
 
 
 def test_valid_rules_roundtrip():
-    rules = parse_rules(rules_form(include_globs="blog/**\nnotes/*.md", public_tags="#shared, public"), current=CURRENT, allow_opt_out=False)
+    rules = parse_rules(rules_form(include_globs="blog/**\nnotes/*.md", public_tags="#shared, public"), current=CURRENT, is_admin=True)
     assert rules.default_policy == "opt_in" and rules.include_globs == ("blog/**", "notes/*.md")
     assert rules.public_tags == ("shared", "public"), "a leading # is stripped"
     assert rules.exclude_globs == (".obsidian/**", "templates/**") and rules.frontmatter_keys == ("publish",)
@@ -63,28 +63,28 @@ def test_valid_rules_roundtrip():
 )
 def test_bad_rule_input_is_rejected(field, value):
     with pytest.raises(FormError):
-        parse_rules(rules_form(**{field: value}), current=CURRENT, allow_opt_out=True)
+        parse_rules(rules_form(**{field: value}), current=CURRENT, is_admin=True)
 
 
 def test_opt_out_needs_admin_and_explicit_confirmation():
     form = rules_form(default_policy="opt_out")
     with pytest.raises(FormError) as e1:
-        parse_rules(form, current=CURRENT, allow_opt_out=False)
+        parse_rules(form, current=CURRENT, is_admin=False)
     assert "관리자" in msgs(e1)
     with pytest.raises(FormError) as e2:
-        parse_rules(form, current=CURRENT, allow_opt_out=True)
+        parse_rules(form, current=CURRENT, is_admin=True)
     assert "확인" in msgs(e2)
-    assert parse_rules({**form, "confirm_opt_out": "on"}, current=CURRENT, allow_opt_out=True).default_policy == "opt_out"
+    assert parse_rules({**form, "confirm_opt_out": "on"}, current=CURRENT, is_admin=True).default_policy == "opt_out"
 
 
 def test_keeping_an_existing_opt_out_policy_needs_no_new_confirmation_or_privileges():
     already = PublishRules(default_policy="opt_out")
-    assert parse_rules(rules_form(default_policy="opt_out"), current=already, allow_opt_out=False).default_policy == "opt_out"
+    assert parse_rules(rules_form(default_policy="opt_out"), current=already, is_admin=False).default_policy == "opt_out"
 
 
 def test_all_errors_are_reported_together():
     with pytest.raises(FormError) as info:
-        parse_rules(rules_form(default_policy="x", frontmatter_keys="", public_tags="a b"), current=CURRENT, allow_opt_out=True)
+        parse_rules(rules_form(default_policy="x", frontmatter_keys="", public_tags="a b"), current=CURRENT, is_admin=True)
     assert len(info.value.errors) >= 3
 
 
@@ -98,7 +98,7 @@ def sync_form(**kw):
 
 
 def test_valid_sync_settings():
-    s = parse_sync(sync_form(pull_interval="120", auto_push="", sync_owner="external"))
+    s = parse_sync(sync_form(pull_interval="120", auto_push="", sync_owner="external"), current=SyncSettings(), is_admin=True)
     assert s == SyncSettings(pull_interval=120.0, push_debounce=5.0, auto_push=False, sync_owner="external")
 
 
@@ -113,7 +113,7 @@ def test_valid_sync_settings():
 )
 def test_bad_sync_input_is_rejected(field, value):
     with pytest.raises(FormError):
-        parse_sync(sync_form(**{field: value}))
+        parse_sync(sync_form(**{field: value}), current=SyncSettings(), is_admin=True)
 
 
 # --- theme ---------------------------------------------------------------------------------------------

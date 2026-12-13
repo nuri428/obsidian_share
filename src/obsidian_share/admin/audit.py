@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -49,6 +50,10 @@ class AuditService:
         with self._factory() as own:
             own.add(row)
             own.commit()
+
+    async def arecord(self, actor: str, action: str, **kwargs: Any) -> None:
+        """``record`` for async handlers: SQLite is blocking and must not run on the event loop."""
+        await asyncio.to_thread(self.record, actor, action, **kwargs)
 
     def recent(self, limit: int = 20) -> list[AuditLog]:
         with self._factory() as session:

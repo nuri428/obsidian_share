@@ -49,7 +49,7 @@ def build_user_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
             created = await asyncio.to_thread(users.create, username, role, form.get("password", ""))
         except BAD_INPUT as exc:
             return page(request, session, status=400, errors=[str(exc)], values={"username": username, "role": role})
-        state.audit.record(session.username, "user.created", target=created.username, detail={"role": created.role}, ip=request_ip(request))
+        await state.audit.arecord(session.username, "user.created", target=created.username, detail={"role": created.role}, ip=request_ip(request))
         return RedirectResponse("/admin/users?notice=user_created", status_code=303)
 
     async def act(request: Request, session: SessionInfo, user_id: str, action: str, notice: str, run) -> Response:  # type: ignore[no-untyped-def]
@@ -60,7 +60,7 @@ def build_user_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
             await asyncio.to_thread(run, target, form)
         except BAD_INPUT as exc:
             return page(request, session, status=400, errors=[str(exc)])
-        state.audit.record(session.username, action, target=target.username, ip=request_ip(request))
+        await state.audit.arecord(session.username, action, target=target.username, ip=request_ip(request))
         return RedirectResponse(f"/admin/users?notice={notice}", status_code=303)
 
     @router.post("/admin/users/{user_id}/role", include_in_schema=False)

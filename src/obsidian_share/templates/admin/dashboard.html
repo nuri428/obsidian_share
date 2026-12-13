@@ -18,7 +18,7 @@
           {% elif v.sync %}<span class="badge {{ 'ok' if v.sync.state in ('ok', 'idle') else 'warn' }}">{{ v.sync.state }}</span>
           {% else %}-{% endif %}
         </td>
-        <td>{% if v.sync and v.sync.last_sync_at %}{{ v.sync.last_sync_at|int|string }}{% else %}-{% endif %}</td>
+        <td>{% if v.sync and v.sync.last_sync_at %}{{ v.sync.last_sync_at|epoch_utc }}{% else %}-{% endif %}</td>
         <td>{{ v.sync.unpushed if v.sync else '-' }}</td>
         <td class="small">{{ v.read_only_reason or (v.sync.last_error if v.sync else '') or '' }}
           {% for w in v.warnings %}<div class="muted">⚠ {{ w }}</div>{% endfor %}</td>

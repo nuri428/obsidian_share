@@ -1,0 +1,130 @@
+"""Frontmatter is attacker-controlled (any git collaborator): it must be cheap to parse, and anything we
+cannot interpret must fail CLOSED (private), never open. Regression tests for the stage 9 reviews."""
+
+import time
+
+import pytest
+
+from obsidian_share.vault.parser import MAX_FRONTMATTER_BYTES, parse_note
+from obsidian_share.vault.visibility import PublishRules, evaluate
+
+OPT_OUT = PublishRules(default_policy="opt_out")
+INCLUDE_ALL = PublishRules(include_globs=("**",))
+
+
+def alias_bomb(depth: int = 12) -> str:
+    lines = ["a0: &a0 [x,x,x,x,x,x,x,x,x]"]
+    lines += [f"a{i}: &a{i} [" + ",".join([f"*a{i - 1}"] * 9) + "]" for i in range(1, depth)]
+    return "---\n" + "\n".join(lines) + f"\ntags: [*a{depth - 1}]\n---\nbody\n"
+
+
+def timed(fn):
+    started = time.perf_counter()
+    result = fn()
+    return result, time.perf_counter() - started
+
+
+# --- cost -----------------------------------------------------------------------------------------------
+def test_an_alias_bomb_is_rejected_instantly_and_the_note_is_private():
+    note, took = timed(lambda: parse_note(alias_bomb()))
+    assert took < 0.5, f"{took:.1f}s"
+    assert note.bad_frontmatter and note.tags == frozenset()
+    assert not evaluate("a.md", note, OPT_OUT).public
+
+
+def test_sexagesimal_numbers_are_plain_text_and_cheap():
+    note, took = timed(lambda: parse_note("---\na: 1" + ":1" * 30_000 + "\nb: 12:30\n---\nbody\n"))
+    assert took < 0.5, f"{took:.1f}s"
+    assert note.frontmatter["b"] == "12:30" and isinstance(note.frontmatter["a"], str)
+    capped, took = timed(lambda: parse_note("---\na: 1" + ":1" * 160_000 + "\n---\nbody\n"))
+    assert capped.bad_frontmatter and took < 0.5, "beyond the size cap it is not even parsed"
+
+
+def test_oversized_frontmatter_is_not_parsed():
+    huge = "---\n" + "k: v\n" * (MAX_FRONTMATTER_BYTES // 4) + "---\nbody\n"
+    note, took = timed(lambda: parse_note(huge))
+    assert note.bad_frontmatter and note.frontmatter == {} and took < 0.5
+
+
+def test_deeply_nested_yaml_is_rejected_not_a_crash():
+    note = parse_note("---\nk: " + "[" * 20_000 + "]" * 20_000 + "\n---\nbody\n")
+    assert note.bad_frontmatter
+
+
+# --- fail closed ------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "---\ntitle: Salary: 2026\npublish: false\n---\nbody",   # YAML error would have dropped publish: false
+        "---\npublish: false\ntags: [private\n---\nbody",         # unterminated flow sequence
+        "---\npublish: false\n\tbad: tab\n---\nbody",             # tab indentation
+        "---\npublish: false\nno closing fence\nbody",            # unterminated frontmatter
+        "---\n- just\n- a list\n---\nbody",                       # frontmatter that is not a mapping
+    ],
+)
+@pytest.mark.parametrize("rules", [OPT_OUT, INCLUDE_ALL], ids=["opt_out", "include-all"])
+def test_frontmatter_we_cannot_read_never_publishes_a_note(text, rules):
+    note = parse_note(text)
+    assert note.bad_frontmatter
+    verdict = evaluate("n.md", note, rules)
+    assert not verdict.public and "frontmatter" in verdict.reason
+
+
+@pytest.mark.parametrize("value", ["false", "False", "no", "off", "0", "[false]", "nope", "{a: 1}"])
+def test_a_publish_key_that_is_not_explicitly_true_is_private(value):
+    note = parse_note(f"---\npublish: {value}\n---\nbody")
+    assert not evaluate("n.md", note, OPT_OUT).public
+
+
+@pytest.mark.parametrize("key", ["Publish", "PUBLISH", "pUbLiSh"])
+def test_frontmatter_keys_are_matched_case_insensitively(key):
+    note = parse_note(f"---\n{key}: false\n---\nbody")
+    assert not evaluate("n.md", note, OPT_OUT).public
+    assert evaluate("n.md", parse_note(f"---\n{key}: true\n---\nbody"), PublishRules()).public
+
+
+def test_an_empty_publish_value_is_no_signal_not_a_veto():
+    assert evaluate("n.md", parse_note("---\npublish:\n---\nbody"), OPT_OUT).public
+
+
+def test_the_good_cases_still_work():
+    note = parse_note("---\ntitle: Hello\ndate: 2026-03-02\ntags: [a, b/c]\n---\n# Hi\nbody #t\n")
+    assert not note.bad_frontmatter and note.frontmatter["title"] == "Hello"
+    assert {"a", "b", "b/c", "t"} <= note.tags
+    assert parse_note("no frontmatter at all").frontmatter == {}
+    assert not parse_note("no frontmatter at all").bad_frontmatter
+    assert parse_note("---\n---\nbody").frontmatter == {}
+
+
+def test_non_scalar_list_items_are_ignored_for_tags_and_aliases():
+    note = parse_note("---\ntags: [ok, [nested, list], {a: b}]\naliases: [fine, [x]]\n---\n")
+    assert note.tags == {"ok"} and note.aliases == ("fine",)
+
+
+# --- comments never reach readers -------------------------------------------------------------------------------
+def test_obsidian_and_html_comments_are_removed_from_body_links_tags_and_title():
+    note = parse_note("# Visible\nkeep %%secret [[Hidden]] #hidden%% this <!-- also secret #x --> end\n")
+    assert "secret" not in note.body and "hidden" not in note.body.lower() and "<!--" not in note.body
+    assert note.links == () and "hidden" not in note.tags and "x" not in note.tags
+    assert "keep" in note.body and "end" in note.body
+
+
+def test_comment_markers_inside_code_are_left_alone():
+    note = parse_note("`%%not a comment%%`\n```\n%%also not%%\n<!-- nor this -->\n```\n")
+    assert "%%not a comment%%" in note.body and "%%also not%%" in note.body and "<!-- nor this -->" in note.body
+
+
+def test_unterminated_comments_and_comment_storms_are_cheap():
+    for payload in ("%%" + "a" * 500_000, "<!--" * 200_000, "%%a" * 200_000, "<!-- x -->" * 100_000):
+        _, took = timed(lambda p=payload: parse_note(p))
+        assert took < 1.5, (payload[:12], f"{took:.1f}s")
+
+
+@pytest.mark.parametrize("lead", ["\n", "\n\n", " \n", "\r\n", "\t\n"])
+@pytest.mark.parametrize("rules", [OPT_OUT, INCLUDE_ALL], ids=["opt_out", "include-all"])
+def test_a_veto_after_leading_blank_lines_still_vetoes(lead, rules):
+    """The previous parser tolerated blank lines before the opening fence; losing that would silently drop
+    a ``publish: false`` and publish the note under opt_out / include globs."""
+    note = parse_note(f"{lead}---\npublish: false\n---\nbody")
+    assert note.frontmatter == {"publish": False}
+    assert not evaluate("n.md", note, rules).public

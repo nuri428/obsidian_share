@@ -67,7 +67,7 @@ def build_token_router(state: AdminState, templates: Jinja2Templates) -> APIRout
             )
         except TokenError as exc:
             return page(request, session, status=400, errors=[str(exc)], values=values)
-        state.audit.record(
+        await state.audit.arecord(
             session.username, "token.created", target=view.name, ip=request_ip(request),
             detail={"prefix": view.prefix, "scopes": list(view.scopes), "vaults": list(view.vaults), "expires": bool(view.expires_at)},
         )
@@ -80,7 +80,7 @@ def build_token_router(state: AdminState, templates: Jinja2Templates) -> APIRout
         known = {t.id: t for t in visible(session)}
         if token_id not in known or not tokens.revoke(token_id, by_user_id=session.user_id, is_admin=session.role == "admin"):
             raise HTTPException(status_code=404)
-        state.audit.record(session.username, "token.revoked", target=known[token_id].name, detail={"prefix": known[token_id].prefix}, ip=request_ip(request))
+        await state.audit.arecord(session.username, "token.revoked", target=known[token_id].name, detail={"prefix": known[token_id].prefix}, ip=request_ip(request))
         return RedirectResponse("/admin/tokens?notice=token_revoked", status_code=303)
 
     return router

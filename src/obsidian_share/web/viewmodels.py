@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from obsidian_share.vault.index import IndexSnapshot, NoteRecord, VaultIndex
+from obsidian_share.vault.parser import scalar_text
 
 
 @dataclass
@@ -19,10 +20,15 @@ class TreeNode:
         return sorted(self.children.values(), key=lambda n: (n.path is not None, n.name.lower()))
 
 
+MAX_TREE_DEPTH = 32  # the sidebar macro recurses per level: a path 400 folders deep must not break every page
+
+
 def build_tree(records: list[NoteRecord]) -> TreeNode:
     root = TreeNode(name="")
     for rec in records:
         *folders, filename = rec.path.split("/")
+        if len(folders) > MAX_TREE_DEPTH:
+            continue  # still reachable by URL, search and links; just not listed in the sidebar
         node = root
         for folder in folders:
             node = node.children.setdefault(f"d:{folder}", TreeNode(name=folder))
@@ -37,11 +43,10 @@ def display_tags(rec: NoteRecord, hidden: tuple[str, ...]) -> list[str]:
 
 def note_meta(rec: NoteRecord) -> dict[str, Any]:
     fm = rec.parsed.frontmatter
-    who = fm.get("publisher") or fm.get("author")
     return {
-        "author": str(who) if who else None,
-        "date": str(fm.get("date") or fm.get("created") or "") or None,
-        "description": str(fm.get("description") or "") or None,
+        "author": scalar_text(fm.get("publisher")) or scalar_text(fm.get("author")),
+        "date": scalar_text(fm.get("date")) or scalar_text(fm.get("created")),
+        "description": scalar_text(fm.get("description")),
     }
 
 

@@ -341,14 +341,30 @@ class IndexSnapshot:
         tag: str | None = None,
         folder: str | None = None,
     ) -> list[dict[str, Any]]:
+        return self.search_with_total(query, public_only=public_only, limit=limit, tag=tag, folder=folder)[0]
+
+    def search_with_total(
+        self,
+        query: str,
+        *,
+        public_only: bool,
+        limit: int = 20,
+        tag: str | None = None,
+        folder: str | None = None,
+        visibility: str = "all",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """(the best ``limit`` hits with snippets, the number of ALL matches). Snippets are built only
+        for the returned page, so a large ``limit`` is the caller's explicit choice."""
         needle = unicodedata.normalize("NFC", query.strip()).lower()
         if not needle:
-            return []
+            return [], 0
         folder_prefix = folder.strip("/") + "/" if folder else None
         wanted_tag = tag.lstrip("#").lower() if tag else None
         hits: list[tuple[int, NoteRecord]] = []
         for rec in self.records(public_only=public_only):
             if folder_prefix and not rec.path.startswith(folder_prefix):
+                continue
+            if visibility != "all" and rec.visibility.public != (visibility == "public"):
                 continue
             if wanted_tag and wanted_tag not in {t.lower() for t in rec.parsed.tags}:
                 continue
@@ -365,7 +381,7 @@ class IndexSnapshot:
                 "public": rec.visibility.public,
             }
             for score, rec in hits[:limit]
-        ]
+        ], len(hits)
 
     @staticmethod
     def _score(rec: NoteRecord, needle: str) -> int:
@@ -520,10 +536,6 @@ class VaultIndex:
 
     def set_rules(self, rules: PublishRules) -> None:
         self.apply(rules=rules)
-
-    def refresh_assets(self) -> None:
-        """Re-scan non-note files (called after pulls or attachment writes)."""
-        self.apply(rescan_assets=True)
 
     # ---- convenience reads (each call uses the then-current snapshot) -------------
     def paths(self) -> list[str]:

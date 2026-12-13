@@ -199,6 +199,13 @@ class VaultRegistry:
             try:
                 if old is not None:
                     await old.stop()
+                    # The new index was read from disk BEFORE the swap; a commit made through the old
+                    # runtime in that window is in git but not in the new index. Re-read now that the
+                    # old runtime can no longer write.
+                    try:
+                        await asyncio.to_thread(new.index.rebuild)
+                    except Exception:
+                        log.exception("vault %s: could not refresh the index after the swap", config.slug)
             finally:
                 if self._started and self._runtimes.get(config.slug) is new:
                     new.start(self._executor)

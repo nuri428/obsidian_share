@@ -15,7 +15,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -213,10 +213,10 @@ class NoteService:
         if visibility not in {"all", "public", "private"}:
             raise McpError("visibility must be 'all', 'public' or 'private'.")
         limit = max(1, min(limit, MAX_LIST_LIMIT))
-        hits = runtime.index.snapshot().search(query, public_only=False, limit=10_000, tag=tag, folder=folder)
-        if visibility != "all":
-            hits = [h for h in hits if h["public"] == (visibility == "public")]
-        return {"results": hits[:limit], "count": min(limit, len(hits)), "total": len(hits), "has_more": len(hits) > limit}
+        hits, total = runtime.index.snapshot().search_with_total(
+            query, public_only=False, limit=limit, tag=tag, folder=folder, visibility=visibility
+        )
+        return {"results": hits, "count": len(hits), "total": total, "has_more": total > len(hits)}
 
     def get_links(self, info: TokenInfo, vault: str | None, path: str, depth: int) -> dict[str, Any]:
         runtime = self.runtime_for(info, vault, "read")
@@ -235,7 +235,7 @@ class NoteService:
             "warnings": list(status.warnings),
             "sync": None if sync is None else {
                 "state": sync.state, "last_error": sync.last_error,
-                "last_sync_at": sync.last_sync_at.isoformat() if sync.last_sync_at else None,
+                "last_sync_at": datetime.fromtimestamp(sync.last_sync_at, UTC).isoformat() if sync.last_sync_at else None,
                 "unpushed_commits": sync.unpushed,
             },
         }
@@ -456,12 +456,16 @@ class NoteService:
             rec = snap.get(linker)
             return rec is not None and rewrite_wikilinks(rec.text, source=src_rel, resolves=resolves, new_target=new_target) != rec.text
 
-        edits = [p for p in candidates if would_change(p)]
-        # a note with uncommitted work is never rewritten (and never committed) by an agent
-        dirty = runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
+        def plan() -> tuple[list[str], set[str]]:
+            edits = [p for p in candidates if would_change(p)]
+            # a note with uncommitted work is never rewritten (and never committed) by an agent
+            return edits, runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
+
+        edits, dirty = await asyncio.to_thread(plan)  # regex work and a git subprocess: not on the event loop
         linkers = [p for p in edits if p not in dirty]
         journal = _Journal()
         changed: list[str] = []
+        audit_detail: dict[str, Any] = {"to": dst_rel}  # filled in by write(), read by _commit AFTER the commit
 
         def write() -> None:
             src_read, src_text = read_for_edit(runtime.root, src_rel)
@@ -485,11 +489,11 @@ class NoteService:
                 self._remember(journal, runtime, linker, before)
                 atomic_write(runtime.root, linker, after)
                 changed.append(linker)
+            audit_detail["links_updated"] = len(changed)
 
         rels = [src_rel, dst_rel, *linkers]
         sha = await self._commit(
-            info, runtime, rels, f"move {src_rel} -> {dst_rel}", "mcp.note_moved", write, journal,
-            {"to": dst_rel, "links_updated": len(changed)},
+            info, runtime, rels, f"move {src_rel} -> {dst_rel}", "mcp.note_moved", write, journal, audit_detail,
         )
         out = {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
         if dirty:

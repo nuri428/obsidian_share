@@ -7,7 +7,6 @@ mistake can never leak a note.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
@@ -36,31 +35,79 @@ class Visibility:
     reason: str
 
 
+MAX_MATCH_PATH = 4096  # longer than any real path: never matches rather than burning CPU
+
+# Glob grammar: ``**/`` any number of directories, ``**`` anything, ``*`` anything but "/", ``?`` one
+# character but "/". It used to be translated into a regex, which backtracks polynomially on stacked
+# wildcards and runs under the index write lock; this is a Thompson NFA, O(pattern x path).
+_ANY, _NOT_SLASH = "\x00any", "\x00not-slash"
+
+
 @lru_cache(maxsize=256)
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    out: list[str] = []
-    i = 0
+def _compile_glob(pattern: str) -> tuple[tuple[tuple[tuple[str, int], ...], ...], tuple[tuple[int, ...], ...]]:
+    trans: list[list[tuple[str, int]]] = [[]]
+    eps: list[list[int]] = [[]]
+
+    def new_state() -> int:
+        trans.append([])
+        eps.append([])
+        return len(trans) - 1
+
+    cur, i = 0, 0
     while i < len(pattern):
         if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
+            inside, after = new_state(), new_state()
+            trans[cur] += [(_ANY, inside), ("/", after)]
+            trans[inside] += [(_ANY, inside), ("/", after)]
+            eps[cur].append(after)  # zero directories
+            cur = after
             i += 3
         elif pattern.startswith("**", i):
-            out.append(".*")
+            trans[cur].append((_ANY, cur))
             i += 2
         elif pattern[i] == "*":
-            out.append("[^/]*")
+            trans[cur].append((_NOT_SLASH, cur))
             i += 1
         elif pattern[i] == "?":
-            out.append("[^/]")
-            i += 1
+            nxt = new_state()
+            trans[cur].append((_NOT_SLASH, nxt))
+            cur, i = nxt, i + 1
         else:
-            out.append(re.escape(pattern[i]))
-            i += 1
-    return re.compile("".join(out) + r"\Z")
+            nxt = new_state()
+            trans[cur].append((pattern[i], nxt))
+            cur, i = nxt, i + 1
+    trans.append([])  # accept state: reached through the final state
+    eps.append([])
+    eps[cur].append(len(trans) - 1)
+    return tuple(tuple(t) for t in trans), tuple(tuple(e) for e in eps)
+
+
+def _closure(states: set[int], eps: tuple[tuple[int, ...], ...]) -> set[int]:
+    stack = list(states)
+    while stack:
+        for target in eps[stack.pop()]:
+            if target not in states:
+                states.add(target)
+                stack.append(target)
+    return states
 
 
 def glob_match(pattern: str, path: str) -> bool:
-    return _compile_glob(pattern).match(path) is not None
+    if len(path) > MAX_MATCH_PATH:
+        return False
+    trans, eps = _compile_glob(pattern)
+    accept = len(trans) - 1
+    active = _closure({0}, eps)
+    for char in path:
+        step: set[int] = set()
+        for state in active:
+            for kind, target in trans[state]:
+                if kind == char or kind == _ANY or (kind == _NOT_SLASH and char != "/"):
+                    step.add(target)
+        if not step:
+            return False
+        active = _closure(step, eps)
+    return accept in active
 
 
 def _any_glob(patterns: tuple[str, ...], path: str) -> str | None:
@@ -68,20 +115,26 @@ def _any_glob(patterns: tuple[str, ...], path: str) -> str | None:
 
 
 def _flag(value: Any) -> bool | None:
+    """True only for an explicit "yes". Anything that is present but not recognisably true (a list, a
+    typo, ``0``) counts as False: a value we cannot interpret must never publish a note."""
     if isinstance(value, bool):
         return value
+    if isinstance(value, (int, float)):
+        return value == 1
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in _TRUE:
-            return True
-        if lowered in _FALSE:
-            return False
-    return None
+        return value.strip().lower() in _TRUE
+    return False
 
 
 def _frontmatter_flags(note: ParsedNote, keys: tuple[str, ...]) -> list[bool]:
-    flags = (_flag(note.frontmatter.get(key)) for key in keys)
-    return [f for f in flags if f is not None]
+    """The publish flag(s) written in frontmatter. Keys match case-insensitively (``Publish: false``
+    is a veto too); an empty value (``publish:``) is no signal at all."""
+    wanted = {key.lower() for key in keys}
+    return [
+        _flag(value)
+        for key, value in note.frontmatter.items()
+        if isinstance(key, str) and key.lower() in wanted and value is not None
+    ]
 
 
 def _matching_tag(note_tags: frozenset[str], wanted: tuple[str, ...]) -> str | None:
@@ -91,6 +144,8 @@ def _matching_tag(note_tags: frozenset[str], wanted: tuple[str, ...]) -> str | N
 
 def evaluate(path: str, note: ParsedNote, rules: PublishRules) -> Visibility:
     """Apply the rules in priority order; the first matching private signal wins."""
+    if note.bad_frontmatter:
+        return Visibility(False, "frontmatter could not be read (kept private)")
     flags = _frontmatter_flags(note, rules.frontmatter_keys)
     if False in flags:
         return Visibility(False, "frontmatter publish: false")

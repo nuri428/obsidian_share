@@ -40,6 +40,7 @@
     </label>
     {% if is_admin %}<label class="check"><input type="checkbox" name="confirm_opt_out"> '공개가 기본'은 규칙이 없는 모든 노트를 공개한다는 것을 이해했습니다</label>{% endif %}
     <label>공개 여부 frontmatter 키 (쉼표 구분) <input name="frontmatter_keys" value="{{ v.frontmatter_keys }}"></label>
+{% if session.role != "admin" %}<p class="muted small">공개 범위를 넓히는 변경(공개 경로·공개 태그 추가, 비공개 태그·제외 패턴 제거, frontmatter 키 변경)은 관리자만 저장할 수 있습니다. 더 엄격하게 하는 변경은 가능합니다.</p>{% endif %}
     <label>공개 태그 <input name="public_tags" value="{{ v.public_tags }}"></label>
     <label>비공개 태그 <input name="private_tags" value="{{ v.private_tags }}"></label>
     <label>공개 경로 패턴 (한 줄에 하나, 예: <code>blog/**</code>) <textarea name="include_globs" rows="3">{{ v.include_globs }}</textarea></label>
@@ -75,6 +76,7 @@
     <label class="check"><input type="checkbox" name="auto_push" {{ 'checked' if v.auto_push }}> 자동 push</label>
     <label>push 최대 시도 <input name="max_push_attempts" value="{{ v.max_push_attempts }}"></label>
     <label>재시도 대기 기준(초) <input name="retry_backoff" value="{{ v.retry_backoff }}"></label>
+{% if session.role != "admin" %}<p class="muted small">아래 두 값(대량 삭제 가드)은 관리자만 바꿀 수 있습니다. 다른 값을 입력하면 저장이 거부됩니다.</p>{% endif %}
     <label>삭제 허용 비율 (한 커밋에서 이 비율을 넘는 삭제는 거부) <input name="max_delete_ratio" value="{{ v.max_delete_ratio }}"></label>
     <label>삭제 가드 적용 최소 파일 수 <input name="min_files_for_delete_guard" value="{{ v.min_files_for_delete_guard }}"></label>
     <button class="btn primary" type="submit">저장</button>

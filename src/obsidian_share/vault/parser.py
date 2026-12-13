@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
 
-import frontmatter
 import yaml
 
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
@@ -23,6 +23,10 @@ _URL = re.compile(r"(?<!\w)\w+://\S+")
 # One non-backtracking pattern per line; closing #s and spaces are trimmed in Python (heading_title).
 # The earlier ``(.+?)[ \t]*#*[ \t]*$`` was polynomial: one 20 KB line froze the whole process.
 _H1 = re.compile(r"^#[ \t]+([^\r\n]+)", re.MULTILINE)
+MAX_FRONTMATTER_BYTES = 64 * 1024  # a note's metadata block; the note itself may be 2 MB
+_FRONTMATTER_OPENER = re.compile(r"\A---[ \t]*\r?\n")
+_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+_SCALARS = (str, int, float, date, datetime)
 MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: unbounded length is quadratic
 MAX_TAG_DEPTH = 8
 
@@ -51,6 +55,10 @@ class ParsedNote:
     links: tuple[WikiLink, ...] = ()
     tags: frozenset[str] = frozenset()
     aliases: tuple[str, ...] = ()
+    # True when a frontmatter block exists but could not be read faithfully (YAML error, unterminated,
+    # too large, not a mapping, aliases). Visibility then FAILS CLOSED: the unreadable block may be
+    # exactly where ``publish: false`` or ``tags: [private]`` was written.
+    bad_frontmatter: bool = False
 
     def title(self, fallback: str) -> str:
         fm_title = self.frontmatter.get("title")
@@ -86,13 +94,19 @@ def _strip_code(text: str) -> str:
     return _INLINE_CODE.sub("", _fenced_lines_removed(text))
 
 
+def scalar_text(value: Any) -> str | None:
+    """Text of a plain scalar, else None: containers are never stringified (``str()`` of a nested
+    structure is unbounded work and meaningless as a title, tag or author)."""
+    if isinstance(value, _SCALARS):
+        return str(value).strip() or None
+    return None
+
+
 def _as_list(value: Any) -> list[str]:
-    if value is None:
-        return []
     if isinstance(value, str):
         return [part.strip() for part in value.split(",") if part.strip()]
     if isinstance(value, (list, tuple)):
-        return [str(item).strip() for item in value if str(item).strip()]
+        return [text for item in value if (text := scalar_text(item))]
     return []
 
 
@@ -103,13 +117,68 @@ def _expand_nested(tag: str) -> set[str]:
     return {"/".join(parts[: i + 1]) for i in range(len(parts))}
 
 
-def _load_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+class _FrontmatterLoader(yaml.SafeLoader):
+    """SafeLoader for untrusted metadata: no aliases (billion-laughs) and no sexagesimal numbers
+    (``1:1:1:...`` is parsed in quadratic time and ``12:30`` should stay text anyway)."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.events.AliasEvent):
+            raise yaml.constructor.ConstructorError(
+                None, None, "aliases are not allowed in note metadata", self.peek_event().start_mark
+            )
+        return super().compose_node(parent, index)
+
+
+_FrontmatterLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if ":[0-5]?[0-9]" not in rx.pattern]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
+    """(metadata, body, ok). ``ok`` is False when a frontmatter block is present but unusable."""
+    # Blank lines before the opening fence are tolerated (the previous parser did, and refusing them
+    # would silently drop a ``publish: false`` written under a stray empty line).
+    start = text.lstrip()
+    if not start.startswith("---"):
+        return {}, text, True
+    match = _FRONTMATTER.match(start)
+    if match is None:
+        return {}, text, _FRONTMATTER_OPENER.match(start) is None  # an opener without a closer is bad
+    body = start[match.end() :]
+    raw = match.group(1)
+    if len(raw) > MAX_FRONTMATTER_BYTES:
+        return {}, body, False
     try:
-        post = frontmatter.loads(text)
-        return dict(post.metadata), post.content
-    except (yaml.YAMLError, ValueError):
-        stripped = re.sub(r"\A---\n.*?\n---\n?", "", text, count=1, flags=re.DOTALL)
-        return {}, stripped
+        data = yaml.load(raw, Loader=_FrontmatterLoader)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return {}, body, False
+    if data is None:
+        return {}, body, True
+    if not isinstance(data, dict):
+        return {}, body, False
+    return data, body, True
+
+
+_COMMENT_SPLIT = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", re.DOTALL)
+_OBSIDIAN_COMMENT = re.compile(r"%%.*?%%", re.DOTALL)
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _strip_comments(text: str) -> str:
+    """Remove ``%%obsidian%%`` and ``<!-- html -->`` comments (outside code): they are the author's
+    private margin notes and must not reach the page, the search index or snippets."""
+    if "%%" not in text and "<!--" not in text:
+        return text
+    parts = _COMMENT_SPLIT.split(text)
+    for index in range(0, len(parts), 2):
+        part = parts[index]
+        if part.count("%%") >= 2:
+            part = _OBSIDIAN_COMMENT.sub("", part)
+        if "<!--" in part and "-->" in part:
+            part = _HTML_COMMENT.sub("", part)
+        parts[index] = part
+    return "".join(parts)
 
 
 def _extract_links(body: str) -> tuple[WikiLink, ...]:
@@ -137,11 +206,13 @@ def _extract_tags(body: str, fm: dict[str, Any]) -> frozenset[str]:
 
 
 def parse_note(text: str) -> ParsedNote:
-    fm, body = _load_frontmatter(text)
+    fm, raw_body, ok = _load_frontmatter(text)
+    body = _strip_comments(raw_body)
     scannable = _strip_code(body)
     return ParsedNote(
         frontmatter=fm,
         body=body,
+        bad_frontmatter=not ok,
         links=_extract_links(scannable),
         tags=_extract_tags(scannable, fm),
         aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),

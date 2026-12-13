@@ -49,14 +49,18 @@ def _checked(form: Form, key: str) -> bool:
 
 
 def parse_list(text: str, *, limit: int, max_len: int, label: str, lower: bool = False) -> list[str]:
+    if len(text) > (limit + 1) * (max_len + 1):  # cannot be a valid list: do not even split it
+        raise FormError([f"{label}이(가) 너무 깁니다 (최대 {limit}개, 항목당 {max_len}자)"])
     if _CONTROL.search(text):
         raise FormError([f"{label}에 허용되지 않는 문자가 있습니다"])
     items: list[str] = []
+    seen: set[str] = set()
     for raw in re.split(r"[,\n]", text):
         item = raw.strip()
         if lower:
             item = item.lower()
-        if item and item not in items:
+        if item and item not in seen:
+            seen.add(item)
             items.append(item)
     if len(items) > limit:
         raise FormError([f"{label}은(는) 최대 {limit}개까지 가능합니다"])
@@ -79,13 +83,30 @@ def _glob_errors(items: list[str], label: str) -> list[str]:
 
 
 # ---- publish rules -------------------------------------------------------------------------------
-def parse_rules(form: Form, *, current: PublishRules, allow_opt_out: bool) -> PublishRules:
+def widening(old: PublishRules, new: PublishRules) -> list[str]:
+    """What ``new`` publishes beyond ``old`` (now or for future notes). Only administrators may do this:
+    an operator who could add ``include_globs=**`` or drop the private tags could publish the whole vault."""
+    found: list[str] = []
+    if set(new.include_globs) - set(old.include_globs):
+        found.append("공개 경로 패턴 추가")
+    if set(new.public_tags) - set(old.public_tags):
+        found.append("공개 태그 추가")
+    if set(old.private_tags) - set(new.private_tags):
+        found.append("비공개 태그 제거")
+    if set(old.exclude_globs) - set(new.exclude_globs):
+        found.append("제외 경로 패턴 제거")
+    if new.frontmatter_keys != old.frontmatter_keys:
+        found.append("frontmatter 키 변경")
+    return found
+
+
+def parse_rules(form: Form, *, current: PublishRules, is_admin: bool) -> PublishRules:
     errors: list[str] = []
     policy = _text(form, "default_policy")
     if policy not in {"opt_in", "opt_out"}:
         errors.append("기본 정책 값이 올바르지 않습니다")
     elif policy == "opt_out" and current.default_policy != "opt_out":
-        if not allow_opt_out:
+        if not is_admin:
             errors.append("'기본 공개' 정책은 관리자만 설정할 수 있습니다")
         elif not _checked(form, "confirm_opt_out"):
             errors.append("'기본 공개'는 규칙이 없는 모든 노트를 공개합니다. 이해했다는 확인란을 체크하세요")
@@ -110,7 +131,7 @@ def parse_rules(form: Form, *, current: PublishRules, allow_opt_out: bool) -> Pu
         errors += _glob_errors(exclude, "제외 경로 패턴")
     if errors:
         raise FormError(errors)
-    return PublishRules(
+    rules = PublishRules(
         default_policy=policy,  # type: ignore[arg-type]
         frontmatter_keys=tuple(keys),  # type: ignore[arg-type]
         public_tags=tuple(public_tags),  # type: ignore[arg-type]
@@ -118,6 +139,9 @@ def parse_rules(form: Form, *, current: PublishRules, allow_opt_out: bool) -> Pu
         include_globs=tuple(include),  # type: ignore[arg-type]
         exclude_globs=tuple(exclude),  # type: ignore[arg-type]
     )
+    if not is_admin and (wider := widening(current, rules)):
+        raise FormError([f"공개 범위를 넓힐 수 있는 변경은 관리자만 저장할 수 있습니다: {', '.join(wider)}"])
+    return rules
 
 
 # ---- sync settings -----------------------------------------------------------------------------------
@@ -135,7 +159,7 @@ def _number(form: Form, key: str, label: str, low: float, high: float, errors: l
     return value
 
 
-def parse_sync(form: Form) -> SyncSettings:
+def parse_sync(form: Form, *, current: SyncSettings, is_admin: bool) -> SyncSettings:
     errors: list[str] = []
     pull = _number(form, "pull_interval", "가져오기 주기(초)", 5, 86400, errors)
     debounce = _number(form, "push_debounce", "push 지연(초)", 0, 300, errors)
@@ -143,6 +167,8 @@ def parse_sync(form: Form) -> SyncSettings:
     backoff = _number(form, "retry_backoff", "재시도 대기 기준(초)", 0.5, 60, errors)
     ratio = _number(form, "max_delete_ratio", "삭제 허용 비율", 0.1, 1.0, errors)
     guard = _number(form, "min_files_for_delete_guard", "삭제 가드 최소 파일 수", 1, 10000, errors, integer=True)
+    if not is_admin and not errors and (ratio != current.max_delete_ratio or int(guard) != current.min_files_for_delete_guard):
+        errors.append("대량 삭제 가드 설정(삭제 허용 비율, 최소 파일 수)은 관리자만 변경할 수 있습니다")
     owner = _text(form, "sync_owner")
     if owner not in SYNC_OWNERS:
         errors.append("동기화 주체 값이 올바르지 않습니다")

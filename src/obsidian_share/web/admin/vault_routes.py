@@ -127,7 +127,7 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
         row = await asyncio.to_thread(admin.row, slug)
         if row is None:
             raise HTTPException(status_code=404)
-        return parse_rules(form, current=rules_of(row), allow_opt_out=session.role == "admin")
+        return parse_rules(form, current=rules_of(row), is_admin=session.role == "admin")
 
     @router.post("/admin/vaults/{slug}/rules/preview", include_in_schema=False)
     async def rules_preview(request: Request, slug: str, session: SessionInfo = Depends(ANY_ROLE)) -> Response:
@@ -162,10 +162,11 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
         slug = valid_slug(slug)
         form = await read_form(request)
         check_csrf(session, form.get("csrf_token", ""))
-        if await asyncio.to_thread(admin.row, slug) is None:
+        row = await asyncio.to_thread(admin.row, slug)
+        if row is None:
             raise HTTPException(status_code=404)
         try:
-            sync = parse_sync(form)
+            sync = parse_sync(form, current=sync_of(row), is_admin=session.role == "admin")
         except FormError as exc:
             return await detail(request, session, slug, status=400, errors=exc.errors, form=form)
         await asyncio.to_thread(admin.update_sync, slug, sync, actor=session.username, ip=request_ip(request))

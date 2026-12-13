@@ -108,6 +108,8 @@ class VaultRuntime:
         rollback: Callable[[], None] | None = None,
     ) -> str | None:
         """``commit`` on the sync executor, so a slow network push can never block the event loop."""
+        if self.closed:  # after shutdown the executor refuses work: say why in the vault's own terms
+            raise RuntimeClosedError("이 볼트는 다시 불러왔거나 종료되었습니다. 새 핸들로 다시 시도하세요")
         call = partial(self.commit, paths, message, author=author, write=write, rollback=rollback)
         return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 

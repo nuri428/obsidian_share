@@ -45,7 +45,7 @@ def build_theme_router(state: AdminState, templates: Jinja2Templates) -> APIRout
             values = {k: v for k, v in form.items() if k != "csrf_token"} | {"multi_vault": form.get("multi_vault") == "on"}
             return page(request, session, values=values, errors=exc.errors, status=400)
         changed = await asyncio.to_thread(state.site_store.update, theme)
-        state.audit.record(session.username, "site.theme_updated", detail={"fields": changed}, ip=request_ip(request))
+        await state.audit.arecord(session.username, "site.theme_updated", detail={"fields": changed}, ip=request_ip(request))
         return RedirectResponse("/admin/theme?notice=theme_saved", status_code=303)
 
     return router
