@@ -547,6 +547,9 @@ def test_a_comment_marker_inside_code_does_not_open_a_comment():
         ("# T\n#pub$x$lic here\n", "public"),         # inline math
         ("# T\n#pub*lic* here\n", "public"),          # emphasis
         ("# T\n#pub[x](a.md)lic here\n", "public"),   # a link
+        ("# T\n#pub[[x|lic]] here\n", "public"),      # a wikilink label after the first half
+        ("# T\n#pu[[a|bl]]ic here\n", "public"),      # ... in the middle
+        ("# T\n[[x|#pub]]lic here\n", "public"),      # ... before the second half
     ],
 )
 def test_a_tag_is_never_glued_together_across_markup_to_make_a_public_tag(text, public_word):
@@ -572,3 +575,13 @@ def test_a_comment_whose_closing_marker_sits_inside_a_code_block_still_hides_wha
 
     note = parse_note("# T\n%% hidden SECRET5\n\n```\n%%\n```\nafter\n")
     assert "SECRET5" not in note.body and "SECRET5" not in note.public_text
+
+
+def test_a_tag_written_in_a_wikilink_label_is_still_a_tag_and_a_private_one_hides_the_page():
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    assert "real" in parse_note("# T\nsee [[x|#real]] here\n").tags
+    rules = PublishRules(default_policy="opt_out", public_tags=(), private_tags=("private",))
+    assert not evaluate("a.md", parse_note("# T\n[[x|#private]] and text\n"), rules).public
+    assert not evaluate("a.md", parse_note("# T\n#priv[[x|ate]] and text\n"), rules).public, "the joined reading still hides it"

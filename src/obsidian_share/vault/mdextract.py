@@ -167,6 +167,9 @@ def read_markdown(body: str) -> MarkdownRead:
                 add(child.content)
                 if kind in ("code_inline", "math_inline"):
                     tag_line.append("\x00")  # a boundary: the words either side are not one word
+                elif kind == "wikilink":
+                    tag_line.append(f"\x00{child.content}\x00")  # its label is a word of its own, whatever touches it
+                    joined_line.append(child.content)
                 else:
                     tag_line.append(child.content)
                     joined_line.append(child.content)
