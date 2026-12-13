@@ -182,10 +182,10 @@ def test_changing_the_host_of_a_vault_does_not_offer_the_stored_token_to_the_new
         return "saved"
 
     other_host = asyncio.run(change("https://evil.example/y.git"))
-    assert seen[-1] == (None, False), "no stored token and no environment or secret-file token went to the new host"
+    assert seen[-1] == (None, True), "the stored token was not carried to the new host (an ambient token would have blocked the move)"
     assert "다른 호스트로 보내지 않습니다" in other_host
     typed = asyncio.run(change("https://new.example/y.git", credential="a-token-for-the-new-host"))
-    assert seen[-1] == ("a-token-for-the-new-host", False), "only the token typed for the new host is used there"
+    assert seen[-1] == ("a-token-for-the-new-host", True), "the token typed for the new host is the one that is tried"
     same_host = asyncio.run(change("https://old.example/other.git"))
     assert seen[-1] == ("the-stored-token", True) and "다른 호스트" not in same_host, "the same host keeps its token"
     assert typed.startswith("연결할 수 없습니다")
@@ -298,3 +298,25 @@ def test_clearing_the_address_also_drops_the_token_stored_for_it(tmp_path, monke
     asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=local, credential=None, clear_credential=False, actor="t", ip="127.0.0.1"))
     with con.state.sessions() as session:
         assert session.scalar(select(Vault.credential_enc).where(Vault.slug == "main")) is None, "no address, no token: a later save of another host finds nothing to send"
+
+
+def test_a_listed_host_is_tested_with_the_environment_token_so_a_private_repository_can_be_saved(tmp_path, monkeypatch):
+    """The guard lets an environment token follow the vault only to a host the operator listed. That is exactly the
+    token a private repository needs for its connection test: it must not be switched off there. (The connection test
+    is replaced, but by one that resolves the credential the way the real one does, so what it is handed is checked.)"""
+    con = Console(tmp_path)
+    con.create("main")  # no address at all
+    admin = VaultAdmin(con.state)
+    local = Path(con.rows()[0].local_path)
+    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token", "GIT_PAT_ALLOWED_HOSTS": "private.example"}
+    tried: list[str | None] = []
+
+    def resolving_test(config, url, branch=None, *, ambient=True):
+        auth = con.registry.auth_for(config, url, ambient=ambient)
+        tried.append(auth.credential.token if auth else None)
+        return (auth is not None, "ok" if auth else "접근 권한이 없습니다")
+
+    monkeypatch.setattr(con.registry, "test_connection", resolving_test)
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url="https://private.example/x.git", local_path=local, credential=None, clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert tried == ["an-environment-token"], "the private repository was tested with the token provisioned for it"
+    assert con.rows()[0].git_url == "https://private.example/x.git"

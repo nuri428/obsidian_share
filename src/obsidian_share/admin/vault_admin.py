@@ -246,7 +246,7 @@ class VaultAdmin:
             old.local_path, old.git_url, old.branch, old.credential_db_value
         )
         if new.git_url and (new.git_url != old.git_url or new.branch != old.branch):
-            ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch, ambient=not host_changed)
+            ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch)
             if not ok:
                 if host_changed and not credential:
                     message += " (저장된 접근 토큰은 다른 호스트로 보내지 않습니다. 이 주소의 접근 토큰을 함께 입력하세요)"
