@@ -31,6 +31,9 @@ class AppSettings(BaseSettings):
     secret_key_previous: tuple[SecretStr, ...] = ()
     data_dir: Path = Path("./data")
     base_url: str = "http://localhost:8000"
+    # Extra origins (comma-separated) allowed besides BASE_URL, e.g. a tailnet-only console address when
+    # BASE_URL is the public Funnel address. They are trusted exactly like BASE_URL: list only addresses you control.
+    extra_origins: str = ""
     setup_token: SecretStr | None = None
     vaults_root: Path | None = None
     vault_path: Path | None = None
@@ -74,6 +77,16 @@ class AppSettings(BaseSettings):
             raise ValueError("BASE_URL must be an http(s) URL with a host")
         return value.rstrip("/")
 
+    @field_validator("extra_origins")
+    @classmethod
+    def _valid_extra_origins(cls, value: str) -> str:
+        entries = [part.strip() for part in value.split(",") if part.strip()]
+        for entry in entries:
+            parts = urlsplit(entry)
+            if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path not in {"", "/"} or parts.query or parts.fragment or re.search(r"\s", entry):
+                raise ValueError(f"EXTRA_ORIGINS: {entry!r} must be an origin like https://host[:port] (no path)")
+        return ",".join(entry.rstrip("/") for entry in entries)
+
     @field_validator("trusted_proxies")
     @classmethod
     def _valid_proxies(cls, value: str) -> str:
@@ -106,6 +119,7 @@ class AppSettings(BaseSettings):
         if parts.hostname in _LOOPBACK:
             port = f":{parts.port}" if parts.port else ""
             origins += [f"{parts.scheme}://{host}{port}" for host in ("localhost", "127.0.0.1", "[::1]")]
+        origins += [entry for entry in self.extra_origins.split(",") if entry]
         return tuple(dict.fromkeys(origins))
 
     @property

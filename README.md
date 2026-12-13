@@ -48,6 +48,26 @@ docker compose up -d --build
 - `BASE_URL`은 compose가 `https://${DOMAIN}`으로 정해 줍니다(`.env`에는 `DOMAIN`만 맞으면 됩니다). 앱 컨테이너는 `init`과 `stop_grace_period: 30s`로 종료 신호를 받아, 진행 중인 git 명령을 약 12초 안에 멈추고 끝납니다.
 - `/admin`을 사내망으로만 열고 싶으면 `Caddyfile`의 주석 처리된 `@console`/`@outsiders` 블록을 켜세요.
 
+## Tailscale Funnel로 /mcp만 공개 (ChatGPT 등 외부 클라이언트)
+
+Tailscale 주소(`100.x`)는 tailnet 밖에서 닿지 않으므로, 인터넷의 MCP 클라이언트를 붙이려면 `/mcp`만 Funnel로 공개합니다. 관리 콘솔에서 **MagicDNS + HTTPS Certificates**를 켜고 ACL에 `funnel` 속성(`nodeAttrs`)을 주어야 합니다.
+
+```
+BASE_URL=https://box.your-tailnet.ts.net
+EXTRA_ORIGINS=https://box.your-tailnet.ts.net:8443,http://100.64.0.1:8000
+BIND_HOST=100.64.0.1
+TRUSTED_PROXIES=100.64.0.1
+```
+
+```bash
+./run.sh --funnel        # 서버 + Funnel(443, /mcp만) + Serve(8443, tailnet 전용 콘솔)
+./run.sh --funnel-off    # 설정 해제
+```
+
+- **Funnel은 포트 단위로 공개됩니다.** 443에는 `/mcp` 핸들러만 만들어 다른 경로는 404이고, 콘솔은 Funnel이 아닌 `:8443`(tailnet 전용)으로만 엽니다.
+- 세션 쿠키는 `BASE_URL`이 `https://`일 때 Secure라서, 콘솔도 https 주소(`:8443`)로 열어야 로그인됩니다. `http://100.x:8000`은 MCP 용도로만 쓰세요.
+- `/mcp`는 `osk_` 토큰 하나로 보호되니, 인터넷에 열 때는 읽기 전용 토큰이나 범위를 좁힌 토큰을 쓰세요. 클라이언트가 Bearer 헤더 방식을 지원하는지 확인하세요(OAuth만 받는 클라이언트도 있습니다).
+
 ## 설정 (환경변수)
 
 | 변수 | 필수 | 설명 |
@@ -59,6 +79,7 @@ docker compose up -d --build
 | `VAULTS_ROOT` | | 콘솔에서 기존 경로를 고를 수 있는 허용 루트 |
 | `VAULT_PATH` | | 첫 실행에 `main` 볼트로 자동 등록할 경로 |
 | `TRUSTED_PROXIES` | | 쉼표로 구분한 **IP 또는 CIDR**(호스트 이름은 거절됩니다). 여기에 속한 프록시가 보낸 `X-Forwarded-For`만 믿습니다. uvicorn 자체의 프록시 헤더 처리는 꺼져 있습니다 |
+| `EXTRA_ORIGINS` | | `BASE_URL` 외에 같은 신뢰를 주는 출처(쉼표 구분, `https://host[:port]` 형태, 경로 없음). 공개 주소(Funnel)를 `BASE_URL`로 두고 콘솔은 tailnet 전용 주소로 열 때 씁니다. 쿠키의 Secure 여부는 계속 `BASE_URL`을 따릅니다. 직접 관리하는 주소만 적으세요 |
 | `LOG_LEVEL` | | `DEBUG` / `INFO`(기본) / `WARNING` / `ERROR`. 모든 줄에 시각, 수준, 로거 이름이 붙습니다 |
 | `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | | git에 그대로 전달됩니다(사내 프록시, 사설 인증서) |
 | `GIT_PAT`, `GIT_PAT_ALLOWED_HOSTS` | | 모든 볼트에 쓰는 토큰. 목록에 있는 호스트로만 전달되고, 목록이 없으면 쓰지 않습니다 |

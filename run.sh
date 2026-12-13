@@ -1,21 +1,60 @@
 #!/usr/bin/env bash
 # obsidian-share 로컬 실행: .env를 읽고, gh 로그인 토큰을 GIT_PAT_MAIN으로 주입해 서버를 띄웁니다.
-# 사용: ./run.sh            (포그라운드)   ./run.sh --bg   (백그라운드, 로그는 data/server.log)
+#
+#   ./run.sh                 포그라운드 (Ctrl+C로 종료)
+#   ./run.sh --bg            백그라운드, 로그는 data/server.log
+#   ./run.sh --funnel        서버를 띄운 뒤 Tailscale Funnel을 켭니다 (아래 "Funnel")
+#   ./run.sh --funnel-off    Funnel/Serve 설정을 지우고 끝냅니다 (서버는 건드리지 않습니다)
+#   ./run.sh --funnel --bg   백그라운드로 띄우고 Funnel도 켭니다
+#
+# 바인드 주소: .env의 BIND_HOST / BIND_PORT. 없으면 BASE_URL의 호스트/포트를 씁니다.
+#
+# Funnel (인터넷에서 ChatGPT 등이 /mcp에 접속):
+#   https://<기기>.<tailnet>.ts.net        443   Funnel(공개)   /mcp 만 앱에 연결. 다른 경로는 404
+#   https://<기기>.<tailnet>.ts.net:8443   8443  Serve(tailnet 전용)  앱 전체(콘솔 포함)
+#   .env 예:  BASE_URL=https://<기기>.<tailnet>.ts.net
+#             EXTRA_ORIGINS=https://<기기>.<tailnet>.ts.net:8443,http://<tailscale ip>:8000
+#             BIND_HOST=<tailscale ip>   TRUSTED_PROXIES=<tailscale ip>
+#   Tailscale 관리 콘솔에서 MagicDNS + HTTPS Certificates, ACL의 funnel 속성이 먼저 켜져 있어야 합니다.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-[ -f .env ] || { echo "error: .env가 없습니다 (SECRET_KEY, BASE_URL, DATA_DIR 등을 설정하세요)" >&2; exit 1; }
+TS="$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale)"
+FUNNEL=0; FUNNEL_OFF=0; BG=0
+for arg in "$@"; do
+  case "$arg" in
+    --bg) BG=1 ;;
+    --funnel) FUNNEL=1 ;;
+    --funnel-off) FUNNEL_OFF=1 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    *) echo "error: 알 수 없는 옵션 $arg (--bg, --funnel, --funnel-off)" >&2; exit 2 ;;
+  esac
+done
 
-# BASE_URL의 호스트/포트와 같은 주소에 바인드합니다. (다른 주소로 오는 콘솔 요청은 403이므로 둘이 같아야 합니다)
-BASE_URL="$(grep -E '^BASE_URL=' .env | tail -1 | cut -d= -f2-)"
+if [ "$FUNNEL_OFF" = 1 ]; then
+  "$TS" funnel reset && "$TS" serve reset
+  echo "Funnel/Serve 설정을 지웠습니다."; exit 0
+fi
+
+[ -f .env ] || { echo "error: .env가 없습니다 (SECRET_KEY, BASE_URL, DATA_DIR 등을 설정하세요)" >&2; exit 1; }
+env_get() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- || true; }
+
+BASE_URL="$(env_get BASE_URL)"
 HOSTPORT="${BASE_URL#*://}"; HOSTPORT="${HOSTPORT%%/*}"
-HOST="${HOSTPORT%%:*}"
-PORT="${HOSTPORT##*:}"; [ "$PORT" = "$HOSTPORT" ] && PORT=8000
+HOST="$(env_get BIND_HOST)"; PORT="$(env_get BIND_PORT)"
+[ -n "$HOST" ] || HOST="${HOSTPORT%%:*}"
+if [ -z "$PORT" ]; then
+  PORT="${HOSTPORT##*:}"; [ "$PORT" = "$HOSTPORT" ] && PORT=8000
+fi
 [ "$HOST" = "localhost" ] && HOST=127.0.0.1
 
 # Tailscale 주소라면 이 맥이 실제로 그 IP를 갖고 있는지 확인합니다.
 if [[ "$HOST" == 100.* ]] && ! ifconfig 2>/dev/null | grep -q "inet $HOST "; then
   echo "error: $HOST 가 이 기기에 없습니다. Tailscale이 켜져 있는지 확인하세요." >&2; exit 1
+fi
+# BASE_URL이 https 주소인데 바인드 주소를 못 정했다면 (호스트가 도메인) 멈춥니다.
+if [[ ! "$HOST" =~ ^[0-9.]+$ ]]; then
+  echo "error: 바인드 주소를 정할 수 없습니다 ('$HOST'). .env에 BIND_HOST=<IP>를 지정하세요." >&2; exit 1
 fi
 
 # 이미 떠 있으면 중복 실행하지 않습니다.
@@ -31,11 +70,24 @@ else
   echo "warn: gh 로그인 토큰이 없어 git 동기화가 비활성입니다. (gh auth login)" >&2
 fi
 
+enable_funnel() {
+  # Funnel은 포트 단위로 공개됩니다. 443에는 /mcp 핸들러만 만들고(다른 경로 404),
+  # 앱 전체(콘솔)는 Funnel이 아닌 8443 Serve(tailnet 전용)에 둡니다.
+  "$TS" serve reset >/dev/null; "$TS" funnel reset >/dev/null
+  "$TS" serve --bg --https=8443 "http://$HOST:$PORT"
+  "$TS" funnel --bg --https=443 --set-path=/mcp "http://$HOST:$PORT/mcp"
+  "$TS" funnel status
+}
+
 echo "obsidian-share: http://$HOST:$PORT  (BASE_URL=$BASE_URL)"
-if [ "${1:-}" = "--bg" ]; then
+if [ "$BG" = 1 ] || [ "$FUNNEL" = 1 ]; then
   mkdir -p data
   nohup uv run obsidian-share run --host "$HOST" --port "$PORT" > data/server.log 2>&1 &
   echo "백그라운드 실행 pid=$!  로그: data/server.log"
+  if [ "$FUNNEL" = 1 ]; then
+    for _ in $(seq 1 30); do curl -fs -o /dev/null "http://$HOST:$PORT/healthz" && break; sleep 1; done
+    enable_funnel
+  fi
 else
   exec uv run obsidian-share run --host "$HOST" --port "$PORT"
 fi

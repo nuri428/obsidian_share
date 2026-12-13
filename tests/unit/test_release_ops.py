@@ -30,6 +30,23 @@ def test_a_loopback_base_url_also_accepts_its_loopback_aliases_but_a_real_domain
     assert settings(base_url="http://192.168.1.5:8000").allowed_origins == ("http://192.168.1.5:8000",), "a LAN address is not an alias of anything"
 
 
+def test_extra_origins_are_allowed_besides_base_url_without_duplicates_and_feed_the_host_list():
+    funnel = settings(
+        base_url="https://box.tail1.ts.net",
+        extra_origins="https://box.tail1.ts.net:8443/, http://100.1.2.3:8000 ,https://box.tail1.ts.net",
+    )
+    assert funnel.allowed_origins == ("https://box.tail1.ts.net", "https://box.tail1.ts.net:8443", "http://100.1.2.3:8000")
+    assert funnel.allowed_hosts == ("box.tail1.ts.net", "box.tail1.ts.net:8443", "100.1.2.3:8000")
+    assert settings(base_url="https://vault.example.com").allowed_origins == ("https://vault.example.com",), "unset adds nothing"
+    assert funnel.cookie_secure is True, "the cookie policy still follows BASE_URL, not the extras"
+
+
+@pytest.mark.parametrize("value", ["box.tail1.ts.net", "ftp://box", "https://box/admin", "https://box?x=1", "https://", "https://a b"])
+def test_an_extra_origin_must_be_a_bare_http_origin(value):
+    with pytest.raises(ValidationError, match="EXTRA_ORIGINS"):
+        settings(extra_origins=value)
+
+
 # --- configuration is checked at start-up, with the variable's own name -------------------------------------------------------
 @pytest.mark.parametrize("value", ["caddy", "10.0.0.1, proxy.internal", "999.1.1.1", "10.0.0.0/99"])
 def test_trusted_proxies_must_be_addresses_or_ranges_not_host_names(value):
