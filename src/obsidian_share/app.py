@@ -10,11 +10,14 @@ from typing import Protocol
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from obsidian_share.admin.state import AdminState
+from obsidian_share.web.admin import build_admin_router
+from obsidian_share.web.admin.deps import LoginRequired
 from obsidian_share.web.public import create_public_router
 from obsidian_share.web.site import SiteProvider
 
@@ -41,7 +44,12 @@ class LifespanHooks(Protocol):
     async def stop(self) -> None: ...
 
 
-def create_app(provider: SiteProvider, *, lifespan_hooks: LifespanHooks | None = None) -> FastAPI:
+def create_app(
+    provider: SiteProvider,
+    *,
+    lifespan_hooks: LifespanHooks | None = None,
+    admin: AdminState | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if lifespan_hooks is not None:
@@ -63,7 +71,15 @@ def create_app(provider: SiteProvider, *, lifespan_hooks: LifespanHooks | None =
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
+        if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
+            # the console shows tokens and settings: never cache it, never index it
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Robots-Tag"] = "noindex, nofollow"
         return response
+
+    @app.exception_handler(LoginRequired)
+    async def login_required(_request: Request, _exc: LoginRequired) -> Response:
+        return RedirectResponse("/admin/login", status_code=303)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -86,5 +102,8 @@ def create_app(provider: SiteProvider, *, lifespan_hooks: LifespanHooks | None =
         return {"status": "ok"}
 
     app.mount("/static", StaticFiles(directory=str(PACKAGE_DIR / "static")), name="static")
+    if admin is not None:
+        app.state.admin = admin
+        app.include_router(build_admin_router(admin, templates))
     app.include_router(create_public_router(provider, templates))
     return app

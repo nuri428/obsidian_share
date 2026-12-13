@@ -1,0 +1,53 @@
+{% extends "admin/base.html" %}
+{% block title %}대시보드{% endblock %}
+{% block content %}
+<h1>대시보드</h1>
+
+<section class="card">
+  <h2>볼트</h2>
+  {% if vaults %}
+  <table class="table">
+    <thead><tr><th>이름</th><th>노트</th><th>동기화</th><th>마지막 동기화</th><th>미반영 커밋</th><th>상태 메시지</th></tr></thead>
+    <tbody>
+    {% for v in vaults %}
+      <tr>
+        <td>{{ v.name }} <span class="muted small">({{ v.slug }})</span></td>
+        <td>{{ v.notes }}</td>
+        <td>
+          {% if v.read_only_reason %}<span class="badge warn">읽기 전용</span>
+          {% elif v.sync %}<span class="badge {{ 'ok' if v.sync.state in ('ok', 'idle') else 'warn' }}">{{ v.sync.state }}</span>
+          {% else %}-{% endif %}
+        </td>
+        <td>{% if v.sync and v.sync.last_sync_at %}{{ v.sync.last_sync_at|int|string }}{% else %}-{% endif %}</td>
+        <td>{{ v.sync.unpushed if v.sync else '-' }}</td>
+        <td class="small">{{ v.read_only_reason or (v.sync.last_error if v.sync else '') or '' }}
+          {% for w in v.warnings %}<div class="muted">⚠ {{ w }}</div>{% endfor %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">연결된 볼트가 없습니다.</p>
+  {% endif %}
+  {% if failures %}
+  <h3>불러오지 못한 볼트</h3>
+  <ul>{% for slug, reason in failures.items() %}<li><code>{{ slug }}</code> — {{ reason }}</li>{% endfor %}</ul>
+  {% endif %}
+</section>
+
+{% if session.role == 'admin' %}
+<section class="card">
+  <h2>최근 활동</h2>
+  {% if recent %}
+  <table class="table small">
+    <thead><tr><th>시각(UTC)</th><th>행위자</th><th>동작</th><th>대상</th><th>IP</th></tr></thead>
+    <tbody>
+    {% for r in recent %}
+      <tr><td>{{ r.at.strftime('%Y-%m-%d %H:%M:%S') }}</td><td>{{ r.actor }}</td><td>{{ r.action }}</td><td>{{ r.target or '' }}</td><td>{{ r.ip or '' }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="muted">기록이 없습니다.</p>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

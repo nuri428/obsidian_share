@@ -54,3 +54,7 @@ source = ["src/obsidian_share"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI declares dependencies as parameter defaults; these calls are idiomatic, not mutable defaults.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Form", "fastapi.Query"]

@@ -1,0 +1,29 @@
+/* Admin console components. Colours only come from the theme variables. */
+body.admin .admin-main { max-width: 64rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+.admin-nav { display: flex; gap: .25rem; flex: 1; }
+.admin-nav a { padding: .25rem .6rem; border-radius: 6px; color: var(--fg); }
+.admin-nav a:hover { background: var(--code-bg); text-decoration: none; }
+.who { white-space: nowrap; }
+form.inline { display: inline; margin: 0; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; margin: 1rem 0; }
+.card.narrow { max-width: 28rem; margin: 3rem auto; }
+.card h1, .card h2 { margin-top: 0; }
+label { display: block; margin: .75rem 0; font-size: .9rem; color: var(--muted); }
+label input, label select, label textarea { display: block; width: 100%; margin-top: .25rem; padding: .45rem .6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+label input:focus, label select:focus, label textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+label.check { display: flex; align-items: center; gap: .5rem; color: var(--fg); }
+label.check input { width: auto; margin: 0; }
+.btn { display: inline-block; padding: .4rem .9rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--fg); cursor: pointer; font: inherit; text-decoration: none; }
+.btn:hover { border-color: var(--accent); text-decoration: none; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.danger { border-color: #c0392b; color: #c0392b; }
+.alert { padding: .6rem .9rem; border-radius: 6px; border: 1px solid var(--border); margin: .75rem 0; }
+.alert.error { border-color: #c0392b; color: #c0392b; }
+.alert.ok { border-color: #2e8b57; color: #2e8b57; }
+.table { width: 100%; border-collapse: collapse; }
+.table th, .table td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.table th { font-size: .8rem; color: var(--muted); font-weight: 600; }
+.badge { display: inline-block; padding: 0 .5rem; border-radius: 999px; font-size: .78rem; border: 1px solid var(--border); }
+.badge.ok { border-color: #2e8b57; color: #2e8b57; }
+.badge.warn { border-color: #d68910; color: #d68910; }
+code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; }

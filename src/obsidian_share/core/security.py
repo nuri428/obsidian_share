@@ -69,14 +69,14 @@ def dummy_verify(password: str) -> bool:
 
 def validate_password(password: str, *, username: str) -> None:
     if len(password) < MIN_PASSWORD_LENGTH:
-        raise PasswordPolicyError(f"the password must be at least {MIN_PASSWORD_LENGTH} characters")
+        raise PasswordPolicyError(f"비밀번호는 {MIN_PASSWORD_LENGTH}자 이상이어야 합니다")
     if len(password) > MAX_PASSWORD_LENGTH:
-        raise PasswordPolicyError(f"the password must be at most {MAX_PASSWORD_LENGTH} characters")
+        raise PasswordPolicyError(f"비밀번호는 {MAX_PASSWORD_LENGTH}자 이하여야 합니다")
     lowered = password.casefold()
     if lowered == username.casefold() or lowered in _COMMON:
-        raise PasswordPolicyError("that password is too easy to guess")
+        raise PasswordPolicyError("너무 추측하기 쉬운 비밀번호입니다")
     if password.isdigit() or len(set(password)) < MIN_DISTINCT_CHARS:
-        raise PasswordPolicyError("use a longer, less repetitive password or a passphrase")
+        raise PasswordPolicyError("더 길고 반복이 적은 비밀번호나 문장형 암호를 사용하세요")
 
 
 def hash_token(token: str) -> str:
