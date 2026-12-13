@@ -233,3 +233,21 @@ def test_a_failed_scaffold_commit_leaves_the_work_tree_and_the_git_index_as_they
     assert runner.run(path, "status", "--porcelain").stdout.strip() == "", "nothing staged, nothing untracked"
     assert not (path / "wiki").exists() and not (path / "raw").exists() and not (path / "SCHEMA.md").exists(), "files and the folders it created are gone"
     assert (path / ".gitkeep").exists(), "what was there before is untouched"
+
+
+def test_a_file_that_appears_while_the_scaffold_is_being_written_is_not_overwritten(tmp_path, monkeypatch):
+    from obsidian_share.vault.runtime import VaultRuntime
+
+    real = VaultRuntime.commit
+
+    def racing(self, paths, message, **kwargs):
+        (self.root / "SCHEMA.md").write_text("USER DATA", encoding="utf-8")  # appears between the check and the write
+        return real(self, paths, message, **kwargs)
+
+    monkeypatch.setattr(VaultRuntime, "commit", racing)
+    con = Console(tmp_path)
+    path = empty_git_vault(tmp_path)
+    res = con.create("kb", path=path, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_skipped_not_empty" in res.headers["location"]
+    assert (path / "SCHEMA.md").read_text(encoding="utf-8") == "USER DATA", "never overwritten, never deleted by a rollback"
+    assert not (path / "wiki").exists() and not (path / "raw").exists()

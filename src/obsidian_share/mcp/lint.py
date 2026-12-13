@@ -58,13 +58,37 @@ def lint_vault(
         seen: set[str] = set()
         for link in record.parsed.links:
             target = snap.resolve_from(record.path, link)
-            if target is None or target in seen or snap.resolve_from(record.path, link, public_only=True) is not None:
-                continue  # the website resolves it to a public page (a public namesake wins): nothing dead
+            if target is None or target in seen:
+                continue
+            shown = snap.resolve_from(record.path, link, public_only=True)
+            shown_record = snap.get(shown) if shown is not None else None
+            if shown_record is not None and shown_record.visibility.public:
+                continue  # the website resolves it to a PUBLIC page (a public namesake wins): nothing dead
             linked = snap.get(target)
             if linked is not None and not linked.visibility.public:
                 seen.add(target)
                 leaks.append({"path": record.path, "target": target})
     found["public_links_to_private"] = sorted(leaks, key=lambda item: (item["path"], item["target"]))
+    # an image a public page embeds that the website will not serve (outside the published folder, excluded):
+    # the page shows only its alt text
+    unserved: list[dict[str, str]] = []
+    for record in notes:
+        if not record.visibility.public:
+            continue
+        reported: set[str] = set()
+        for link in record.parsed.links:
+            if not link.embed:
+                continue
+            if link.relative:
+                asset = snap.resolve_relative_asset(record.path, link.target)
+                served = asset in snap.public_assets()
+            else:
+                asset = snap.resolve_asset(link.target)
+                served = snap.resolve_public_asset(link.target) is not None
+            if asset and not served and asset not in reported:
+                reported.add(asset)
+                unserved.append({"path": record.path, "target": asset})
+    found["unserved_assets"] = sorted(unserved, key=lambda item: (item["path"], item["target"]))
     by_title: dict[str, list[str]] = defaultdict(list)
     for record in regular:
         by_title[record.title].append(record.path)

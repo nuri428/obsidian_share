@@ -36,13 +36,23 @@ def test_links_in_code_escaped_or_external_are_not_vault_links(text):
     assert links(text) == []
 
 
-def test_a_huge_or_bracket_storm_note_still_indexes_quickly_with_the_fallback():
+def test_a_huge_or_bracket_storm_note_is_still_indexed_quickly_by_the_fallback():
     import time
 
     started = time.perf_counter()
     note = parse_note("[[[[" * 100_000 + "\n[ok](t/a.md)")
     assert time.perf_counter() - started < 1.5
-    assert ("t/a.md", False) in links("[ok](t/a.md)") and note is not None
+    assert ("t/a.md", False) in [(l.target, l.embed) for l in note.links if l.relative], "the bounded regex still reads the real link"
+    assert note.public_text == "", "past the limit nothing of the page is searchable in public (fails closed)"
+
+
+def test_soft_breaks_in_link_text_are_a_space_and_other_syntaxes_follow_the_renderer():
+    (link,) = [l for l in parse_note("[a\nb](x.md)").links if l.relative]
+    assert link.alias == "a b"
+    assert links("$[a](x.md)$") == [], "inside dollar math it is math, not a link"
+    assert links("| h |\n|---|\n| [x](t/a.md) |") == [("t/a.md", False)], "tables"
+    assert links("text[^1]\n\n[^1]: see [x](t/a.md)") == [("t/a.md", False)], "footnote definitions"
+    assert links("![i][r]\n\n[r]: img/a.png") == [("img/a.png", True)]
 
 
 # --- rewriting -----------------------------------------------------------------------------------------------------------
@@ -113,3 +123,46 @@ def test_mask_code_keeps_the_length_and_newlines():
     text = "a `b` c\n```\nx\n```\nend"
     masked = mask_code(text)
     assert len(masked) == len(text) and masked.count("\n") == text.count("\n") and "x" not in masked and masked.endswith("end")
+
+
+# --- code the renderer shows as code is never edited ----------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "para\n\n    [x](../t/target.md)\n",                                  # indented code block
+        "para\n\n\t[x](../t/target.md)\n",
+        "> ~~~\n> [x](../t/target.md)\n> ~~~\n",                              # fence inside a blockquote
+        "- item\n\n    ```\n    [x](../t/target.md)\n\n    ```\n",         # fence inside a list item, blank line inside
+        "```\n``` not a closer\n[x](../t/target.md)\n```\n",                  # a closer has nothing after the fence
+        "[^1]: [x](../t/target.md) the footnote text mentions target.md\n",    # not a reference definition... and see below
+    ],
+)
+def test_more_code_shapes_are_left_alone(text):
+    out = rewrite(text)
+    if text.startswith("[^1]"):
+        assert out == text.replace("](../t/target.md)", "](../moved/target2.md)"), "a real link inside a footnote IS rewritten"
+        assert rewrite("[^1]: ../t/target.md was renamed\n") == "[^1]: ../t/target.md was renamed\n", "a footnote is not a reference definition"
+    else:
+        assert out == text, text
+
+
+def test_a_code_span_cannot_cross_a_paragraph_and_a_fence_opener_cannot_have_a_backtick_in_its_info():
+    assert rewrite("`a\n\n[x](../t/target.md)\n\nb`") == "`a\n\n[x](../moved/target2.md)\n\nb`"
+    assert rewrite("```a`b\n[x](../t/target.md)\n") == "```a`b\n[x](../moved/target2.md)\n", "not a fence: the link is live"
+
+
+def test_a_reference_definition_of_an_attachment_follows_the_note_that_holds_it():
+    text = "![i][r]\n\n[r]: ../img/pic.png\n"
+    out = rewrite_markdown_links(text, old_path="wiki/l.md", new_path="wiki/sub/l.md", moved={}, exists=lambda p: p if p == "img/pic.png" else None)
+    assert out == "![i][r]\n\n[r]: ../../img/pic.png\n"
+
+
+@pytest.mark.parametrize("dst", ["wiki/Meeting: plan.md", "wiki/re:view.md", "a/Q&A.md", "a/Q&amp;A.md", "a/tab\tname.md", "a/ctl\x01.md"])
+def test_destinations_that_would_read_as_a_scheme_an_entity_or_control_text_survive_the_real_parser(dst):
+    from obsidian_share.vault.links import candidates, parse_target
+    from obsidian_share.vault.mdextract import extract_markdown_links
+
+    out = rewrite("[x](../t/target.md)", dst=dst, at="wiki/l.md")
+    (raw,) = extract_markdown_links(out)  # the Markdown parser, not a slice of the text
+    target = parse_target(raw.href)
+    assert target is not None and candidates("wiki/l.md", target)[0] == dst, (dst, out)

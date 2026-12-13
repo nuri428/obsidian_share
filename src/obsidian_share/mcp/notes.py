@@ -170,32 +170,42 @@ def append_text(text: str, addition: str, heading: str | None = None, *, list_he
 
 # ---- standard markdown links ----------------------------------------------------------------------
 _BACKTICKS = re.compile(r"`+")
-_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>)*[ \t]*")
+_FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})(.*)$")
 _BLANK_LINE = re.compile(r"\n[ \t]*\n")
 _RUN_LOOKAHEAD = 40  # code spans are looked for among the next few backtick runs only: keeps this linear
 
 
 def mask_code(text: str) -> str:
-    """``text`` with fenced blocks and code spans blanked out (same length, NUL), following CommonMark: a
-    fence closes with the same character, at least as long, on a line of its own (an unclosed one runs to
-    the end); a code span is a backtick run closed by a run of EXACTLY the same length in the same
-    paragraph. A link whose TEXT contains a code span is still a link, so only the code is blanked."""
+    """``text`` with code blanked out (same length, NUL), following CommonMark closely enough that a link the
+    renderer shows as code is never edited: fenced blocks (also inside a blockquote or a list item; a fence
+    closes with the same character, at least as long, on a line of its own; an unclosed one runs to the
+    end), indented code blocks (after a blank line), and code spans (a backtick run closed by a run of
+    EXACTLY the same length in the same paragraph). A link whose TEXT contains a code span is still a link,
+    so only the code is blanked. Where this over-masks a link the renderer follows, ``move_note`` reports
+    it as not updated; it never edits code."""
     chars = list(text)
     offset, fence = 0, None
+    prev_blank, in_indented = True, False
     for line in text.splitlines(keepends=True):
         body = line.rstrip("\r\n")
-        if fence is None:
-            opened = _FENCE_OPEN.match(body)
-            if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
-                fence = (opened.group(1)[0], len(opened.group(1)))
-                masked = True
-            else:
-                masked = False
-        else:
-            closer = body.strip()
+        inner = body[_QUOTE_PREFIX.match(body).end():]  # type: ignore[union-attr]
+        blank = not body.strip()
+        masked = False
+        if fence is not None:
             masked = True
-            if closer and len(closer) >= fence[1] and set(closer) == {fence[0]} and body.lstrip(" ").startswith(fence[0]) and len(body) - len(body.lstrip(" ")) <= 3:
+            closer = inner.strip()
+            if closer and len(closer) >= fence[1] and set(closer) == {fence[0]}:
                 fence = None
+        else:
+            opened = _FENCE_OPEN.match(inner)
+            if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+                fence, masked, in_indented = (opened.group(1)[0], len(opened.group(1))), True, False
+            elif body.startswith(("    ", "\t")) and (prev_blank or in_indented):
+                masked, in_indented = True, True
+            elif not blank:
+                in_indented = False
+        prev_blank = blank
         if masked:
             for i in range(offset, offset + len(body)):
                 chars[i] = "\x00"
@@ -219,10 +229,14 @@ def mask_code(text: str) -> str:
     return "".join(chars)
 
 
+_CONTROL = re.compile(r"[\x00-\x20\x7f]")
+
+
 def _written_destination(href: str, raw: str) -> str:
     """``href`` (a decoded vault path) spelled the way the author spelled ``raw`` (bracketed or not,
-    percent-encoded or not), keeping ``?query`` and ``#fragment``; characters that would change what the
-    link means (``% ? # < >``, and space and parentheses when not bracketed) are always escaped."""
+    percent-encoded or not), keeping ``?query`` and ``#fragment``. Characters that would change what the link
+    means are always escaped: ``% ? # < > & :`` (a ``:`` makes ``re:view.md`` a URL scheme, ``&`` starts an
+    entity), control characters, and space and parentheses when not bracketed."""
     text = raw.strip()
     bracketed = text.startswith("<") and text.endswith(">")
     inner = text[1:-1] if bracketed else text
@@ -232,9 +246,11 @@ def _written_destination(href: str, raw: str) -> str:
     if "%" in path_part:
         written = quote(href, safe="/")
     else:
-        written = href.replace("%", "%25").replace("?", "%3F").replace("#", "%23").replace("<", "%3C").replace(">", "%3E")
+        for char, escaped in (("%", "%25"), ("?", "%3F"), ("#", "%23"), ("<", "%3C"), (">", "%3E"), ("&", "%26"), (":", "%3A")):
+            href = href.replace(char, escaped)
+        written = _CONTROL.sub(lambda m: m.group(0) if (m.group(0) == " " and bracketed) else f"%{ord(m.group(0)):02X}", href)
         if not bracketed:
-            written = written.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+            written = written.replace("(", "%28").replace(")", "%29")
     if has_query:
         written += f"?{query}"
     if "#" in inner:

@@ -32,6 +32,10 @@ from obsidian_share.vault.source import SourceError
 from obsidian_share.vault.visibility import PublishRules
 
 log = logging.getLogger(__name__)
+
+
+class _ScaffoldConflictError(Exception):
+    """A scaffold target appeared between the check and the write: the existing file must be left alone."""
 _DUPLICATE = "같은 슬러그의 볼트가 이미 있거나, 다른 볼트의 디렉터리와 겹칩니다"
 
 
@@ -105,6 +109,10 @@ class VaultAdmin:
         made_dirs: list[Path] = []
 
         def write() -> None:
+            # again, now under the vault's locks: the sync loop and the file watcher are already running, so
+            # something may have appeared since the check above, and it must never be overwritten
+            if any(os.path.lexists(runtime.root / rel) for rel in files):
+                raise _ScaffoldConflictError
             for rel in files:
                 parent = (runtime.root / rel).parent
                 missing = [d for d in (parent, *parent.parents) if d != runtime.root and not d.exists() and runtime.root in d.parents]
@@ -115,7 +123,7 @@ class VaultAdmin:
         def rollback() -> None:
             for rel in written:
                 resolve_in_vault(runtime.root, rel).unlink(missing_ok=True)
-            if runtime.repo is not None:
+            if runtime.repo is not None and written:
                 try:
                     runtime.repo.unstage(list(files))  # our own `git add`: the index must look as before
                 except Exception:
@@ -126,6 +134,8 @@ class VaultAdmin:
 
         try:
             await asyncio.to_thread(runtime.commit, list(files), "chore: scaffold LLM wiki", write=write, rollback=rollback)
+        except _ScaffoldConflictError:
+            return "scaffold_skipped_not_empty"
         except Exception:
             log.exception("vault %s: could not write the starter template", data.slug)
             return "scaffold_failed"

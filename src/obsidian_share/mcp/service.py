@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -34,6 +35,8 @@ from obsidian_share.mcp.notes import (
 )
 from obsidian_share.sync.repo import Identity
 from obsidian_share.vault.index import MAX_NOTE_BYTES, NoteRecord
+from obsidian_share.vault.links import Target
+from obsidian_share.vault.links import candidates as link_candidates
 from obsidian_share.vault.parser import parse_note
 from obsidian_share.vault.paths import PathError, ensure_note_path, normalize_rel, resolve_in_vault
 from obsidian_share.vault.profiles import profile_for
@@ -521,20 +524,49 @@ class NoteService:
             rec = snap.get(linker)
             return rec is not None and fix_links(rec.text, old=linker, new=linker) != rec.text
 
-        def still_points_at_src(linker: str) -> bool:
-            """After the rewrite, does a standard link in ``linker`` still lead to the old path? That is a link
-            form the rewriter cannot edit (the index knows it, the rewrite does not): report it, never hide it."""
+        def exists_after(path: str) -> str | None:
+            """``exists`` as it will be once the move is done."""
+            if unicodedata.normalize("NFC", path).casefold() == dst_rel.casefold():
+                return dst_rel
+            found = exists(path)
+            return None if found == src_rel else found
+
+        def first(paths_: list[str], present: Callable[[str], str | None]) -> str | None:
+            return next((found for p in paths_ if (found := present(p))), None)
+
+        def links_changed_meaning(before: str, after: str, *, old: str, new: str) -> bool:
+            """Does any standard link in a note that lived at ``old`` and now (with text ``after``) lives at
+            ``new`` mean something different from before the move? That is a link form the rewriter could not
+            edit (the index knows it, the rewrite does not): report it, never leave it silently broken."""
+            was = [link for link in parse_note(before).links if link.relative]
+            now = [link for link in parse_note(after).links if link.relative]
+            if len(was) != len(now):
+                return True
+            for b, a in zip(was, now, strict=True):
+                meant = first(link_candidates(old, Target(b.target)), exists)
+                if meant is None:
+                    continue  # it was broken before: not caused by this move
+                if first(link_candidates(new, Target(a.target)), exists_after) != {src_rel: dst_rel}.get(meant, meant):
+                    return True
+            return False
+
+        def not_updated(linker: str) -> bool:
             rec = snap.get(linker)
+            return rec is not None and links_changed_meaning(rec.text, fix_links(rec.text, old=linker, new=linker), old=linker, new=linker)
+
+        def own_links_broken() -> bool:
+            rec = snap.get(src_rel)
             if rec is None:
                 return False
-            after = parse_note(fix_links(rec.text, old=linker, new=linker))
-            return any(link.relative and snap.resolve_from(linker, link) == src_rel for link in after.links)
+            moved_text = rewrite_markdown_links(rec.text, old_path=src_rel, new_path=dst_rel, moved={src_rel: dst_rel}, exists=exists)
+            return links_changed_meaning(rec.text, moved_text, old=src_rel, new=dst_rel)
 
         def plan() -> tuple[list[str], set[str], list[str]]:
             edits = [p for p in candidates if would_change(p)]
             # a note with uncommitted work is never rewritten (and never committed) by an agent
             dirty_now = runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
-            return edits, dirty_now, [p for p in candidates if p not in dirty_now and still_points_at_src(p)]
+            unfixed = [p for p in candidates if p not in dirty_now and not_updated(p)]
+            return edits, dirty_now, unfixed + ([dst_rel] if own_links_broken() else [])
 
         edits, dirty, unfixed = await asyncio.to_thread(plan)  # regex work and a git subprocess: not on the event loop
         linkers = [p for p in edits if p not in dirty]

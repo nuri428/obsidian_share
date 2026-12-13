@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from obsidian_share.vault.links import MD_LINK, parse_target
-from obsidian_share.vault.mdextract import RawLink, extract_markdown_links
+from obsidian_share.vault.mdextract import RawLink, read_markdown
 
 _FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 _INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -71,6 +71,8 @@ class ParsedNote:
     # Tags that appear ONLY inside comments. They never reach the page, but a private marker an author
     # left in a comment must still veto publication (visibility counts these for private tags only).
     comment_tags: frozenset[str] = frozenset()
+    # What the rendered page shows as text (see mdextract): the body of PUBLIC search and its snippets.
+    public_text: str = ""
 
     def title(self, fallback: str) -> str:
         fm_title = self.frontmatter.get("title")
@@ -263,19 +265,23 @@ MAX_TOKEN_PARSE_CHARS = 300_000
 MAX_TOKEN_PARSE_BRACKETS = 20_000
 
 
-def _raw_markdown_links(body: str) -> list[RawLink]:
+def _read_markdown(body: str) -> tuple[list[RawLink], str]:
+    """(standard links, text an anonymous reader sees). Past the size limits, or if the parser fails, the
+    links come from the bounded regex and the visible text is EMPTY: public search then matches such a
+    note by title, path and tags only. Failing closed beats guessing what the page renders away."""
     if len(body) <= MAX_TOKEN_PARSE_CHARS and body.count("[") <= MAX_TOKEN_PARSE_BRACKETS:
         try:
-            return extract_markdown_links(body)
+            read = read_markdown(body)
+            return read.links, read.text
         except Exception:  # noqa: BLE001 - a parser failure must never stop a note from being indexed
-            _log.warning("markdown link extraction failed; reading the note with the regex fallback", exc_info=True)
+            _log.warning("markdown reading failed; using the regex fallback", exc_info=True)
     return [
         RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")
         for m in MD_LINK.finditer(_strip_code(body))
-    ]
+    ], ""
 
 
-def _extract_links(scannable: str, body: str) -> tuple[WikiLink, ...]:
+def _extract_links(scannable: str, raw_links: list[RawLink]) -> tuple[WikiLink, ...]:
     links = [
         WikiLink(
             target=m.group(2).strip(),
@@ -285,7 +291,7 @@ def _extract_links(scannable: str, body: str) -> tuple[WikiLink, ...]:
         )
         for m in _WIKILINK.finditer(scannable)
     ]
-    for raw in _raw_markdown_links(body):
+    for raw in raw_links:
         target = parse_target(raw.href)
         if target is None:
             continue
@@ -311,6 +317,7 @@ def parse_note(text: str) -> ParsedNote:
     fm, raw_body, ok = _load_frontmatter(text)
     body, removed_a = _strip_comments(raw_body)
     scannable = _strip_code(body)
+    raw_links, visible_text = _read_markdown(body)
     tags = _extract_tags(scannable, fm)
     comment_only: frozenset[str] = frozenset()
     if "%%" in raw_body or "<!--" in raw_body:
@@ -329,7 +336,8 @@ def parse_note(text: str) -> ParsedNote:
         body=body,
         bad_frontmatter=not ok,
         comment_tags=frozenset(comment_only),
-        links=_extract_links(scannable, body),
+        links=_extract_links(scannable, raw_links),
+        public_text=visible_text,
         tags=tags,
         aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),
     )

@@ -20,16 +20,6 @@ _MD_NOISE = re.compile(
 )
 
 
-_LINK_DEST = re.compile(r"(!?\[[^\]\n]{0,300}\])\([^)\n]{0,1000}\)")  # [text](dest "title") -> [text]
-_REF_DEF = re.compile(r"(?m)^ {0,3}\[[^\]\n]{1,200}\]:[^\n]{0,1000}$")  # [label]: dest
-
-
-def public_text(body: str) -> str:
-    """The body as an anonymous reader can tell it: link destinations and reference definitions are gone
-    (a page rendered them to a link or, for a private target, to plain text without any path)."""
-    return _REF_DEF.sub("", _LINK_DEST.sub(lambda m: m.group(1), body))
-
-
 def plain(text: str) -> str:
     """Strip markdown syntax so snippets read as plain text."""
     return _MD_NOISE.sub(lambda m: m.group(1) or m.group(2) or "", text)

@@ -49,8 +49,8 @@ def test_an_llm_wiki_report_lists_each_problem_class(snapshot):
     assert report["hidden_by_rules"] == [{"path": "wiki/secret.md", "reason": "private tag #private"}]
     assert report["public_links_to_private"] == [{"path": "wiki/b.md", "target": "wiki/secret.md"}, {"path": "wiki/index.md", "target": "wiki/secret.md"}]
     assert report["duplicate_titles"] == [{"title": "Same", "paths": ["wiki/dup1.md", "wiki/sub/dup2.md"]}]
-    assert report["counts"] == {"orphans": 1, "broken_links": 2, "missing_sources": 2, "hidden_by_rules": 1, "public_links_to_private": 2, "duplicate_titles": 1}
-    assert report["checks"] == ["orphans", "broken_links", "missing_sources", "hidden_by_rules", "public_links_to_private", "duplicate_titles"]
+    assert report["counts"] == {"orphans": 1, "broken_links": 2, "missing_sources": 2, "hidden_by_rules": 1, "public_links_to_private": 2, "unserved_assets": 0, "duplicate_titles": 1}
+    assert report["checks"] == ["orphans", "broken_links", "missing_sources", "hidden_by_rules", "public_links_to_private", "unserved_assets", "duplicate_titles"]
 
 
 def test_pages_outside_the_wiki_folder_are_not_linted(snapshot):
@@ -104,7 +104,7 @@ def test_an_obsidian_vault_gets_the_generic_checks_over_the_whole_vault(snapshot
         snapshot, scope=OBSIDIAN.folder_scope("wiki"), special=OBSIDIAN.special_pages("wiki"),
         requires_sources=OBSIDIAN.requires_sources, scope_is_public=False, limit=50,
     )
-    assert report["scope"] == "" and report["checks"] == ["orphans", "broken_links", "public_links_to_private", "duplicate_titles"]
+    assert report["scope"] == "" and report["checks"] == ["orphans", "broken_links", "public_links_to_private", "unserved_assets", "duplicate_titles"]
     assert {"path": "notes/outside.md", "target": "gone.md"} in report["broken_links"]
     assert "missing_sources" not in report and "hidden_by_rules" not in report
 
@@ -131,3 +131,40 @@ def test_lint_agrees_with_the_website_about_which_page_a_link_means_and_who_link
     assert report["public_links_to_private"] == [], "[[Foo]] resolves to the PUBLIC namesake on the site: nothing is dead"
     assert "wiki/x/Foo.md" not in report["orphans"], "it is linked from the public index"
     assert "wiki/fromraw.md" in report["orphans"], "linked only from a private note: unreachable on the website"
+
+
+def _vault(tmp_path, files):
+    for rel, text in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    return VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+
+
+def test_a_wikilink_from_a_public_page_to_a_private_note_is_reported_in_every_form(tmp_path):
+    snap = _vault(tmp_path, {
+        "wiki/index.md": "# I\nsee [[Secret]] and ![[Secret]] and [[hidden]] and [[hidden|alias]] and again [[Secret]]\n",
+        "raw/Secret.md": "# S\n",
+        "wiki/hidden.md": "---\ntags: [private]\n---\n# H\n",
+    })
+    report = wiki_lint(snap)
+    assert report["public_links_to_private"] == [
+        {"path": "wiki/index.md", "target": "raw/Secret.md"}, {"path": "wiki/index.md", "target": "wiki/hidden.md"},
+    ], "once per target, wikilinks included (they resolve to a private note when no public namesake exists)"
+
+
+def test_a_public_page_embedding_an_image_the_site_will_not_serve_is_reported(tmp_path):
+    snap = _vault(tmp_path, {
+        "wiki/index.md": "# I\n![a](../raw/scan.png) ![b](ok.png) ![[scan2.png]] ![[ok.png]]\n",
+        "wiki/ok.png": b"x", "raw/scan.png": b"x", "raw/scan2.png": b"x",
+    })
+    assert wiki_lint(snap)["unserved_assets"] == [
+        {"path": "wiki/index.md", "target": "raw/scan.png"}, {"path": "wiki/index.md", "target": "raw/scan2.png"},
+    ]
+
+
+def test_a_bare_image_name_prefers_the_copy_inside_the_published_folder(tmp_path):
+    snap = _vault(tmp_path, {"wiki/index.md": "# I\n![[pic.png]]\n", "raw/pic.png": b"x", "wiki/deep/er/pic.png": b"y"})
+    assert snap.public_assets() == frozenset({"wiki/deep/er/pic.png"}), "the shorter private path must not shadow the one the site can serve"
+    assert snap.resolve_public_asset("pic.png") == "wiki/deep/er/pic.png"
+    assert wiki_lint(snap)["unserved_assets"] == []

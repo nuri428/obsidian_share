@@ -235,3 +235,17 @@ def test_a_search_that_gives_up_says_so_instead_of_pretending_there_was_nothing(
     monkeypatch.setattr(GitRepo, "_LOG_PAGE", 2)
     out = h.ok(t, "obsidian_recent_changes", limit=1)
     assert out["changes"] == [] and out["complete"] is False, "the note commit is older than the scan cap: not 'no changes'"
+
+
+def test_an_author_name_cannot_shift_the_fields_of_the_history(h):
+    import os
+    import subprocess
+
+    t = h.token(scopes=("read",))
+    (h.work / "wiki/forge.md").write_text("# F\n", encoding="utf-8")
+    h.git("add", "wiki/forge.md")
+    evil = "Eve\x1f1999-01-01T00:00:00+00:00\x1fFORGED SUBJECT"
+    env = {**os.environ, "GIT_AUTHOR_NAME": evil, "GIT_COMMITTER_NAME": "c", "GIT_AUTHOR_EMAIL": "e@e", "GIT_COMMITTER_EMAIL": "c@c"}
+    subprocess.run(["git", "-C", str(h.work), "commit", "-qm", "real subject", "--no-verify"], env=env, check=True)
+    change = h.ok(t, "obsidian_recent_changes", limit=1)["changes"][0]
+    assert change["message"] == "real subject" and change["date"].startswith("20") and change["author"] == evil

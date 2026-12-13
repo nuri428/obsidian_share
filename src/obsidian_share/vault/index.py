@@ -29,7 +29,7 @@ from typing import Any
 from obsidian_share.vault.links import Target, candidates
 from obsidian_share.vault.parser import ParsedNote, WikiLink, parse_note
 from obsidian_share.vault.paths import PathError, ensure_note_path
-from obsidian_share.vault.snippet import make_snippet, public_text
+from obsidian_share.vault.snippet import make_snippet
 from obsidian_share.vault.visibility import PublishRules, Visibility, evaluate, glob_match
 from obsidian_share.vault.walk import SafeRead, iter_vault_files, read_regular_file
 
@@ -304,8 +304,31 @@ class IndexSnapshot:
 
         return self._cached("asset-names", build).get(wanted.lower())
 
+    def _servable(self, asset: str) -> bool:
+        """May the website serve this attachment, were a public note to embed it? (inside the published
+        folder, not excluded)"""
+        return asset.startswith(self.rules.scope) and not any(glob_match(p, asset) for p in self.rules.exclude_globs)
+
+    def resolve_servable_asset(self, name: str) -> str | None:
+        """``resolve_asset`` that prefers an attachment the site may serve: with ``raw/pic.png`` and
+        ``wiki/sub/pic.png``, the bare name ``pic.png`` on a public page means the second, not the shorter
+        private one."""
+        found = self.resolve_asset(name)
+        if found is not None and self._servable(found):
+            return found
+        wanted = unicodedata.normalize("NFC", name.strip()).lstrip("/")
+        if "/" in wanted:
+            return None
+        matches = [a for a in self.assets if self._servable(a) and a.rsplit("/", 1)[-1].lower() == wanted.lower()]
+        return min(matches, key=_depth_key) if matches else None
+
+    def resolve_public_asset(self, name: str) -> str | None:
+        """The attachment a public page showing ``name`` really serves, or None (looks like a missing file)."""
+        found = self.resolve_servable_asset(name)
+        return found if found is not None and found in self.public_assets() else None
+
     def public_assets(self) -> frozenset[str]:
-        """Attachments embedded by a public note and not excluded by the publish rules."""
+        """Attachments embedded by a public note and servable (inside the published folder, not excluded)."""
 
         def build() -> frozenset[str]:
             found: set[str] = set()
@@ -314,9 +337,9 @@ class IndexSnapshot:
                     asset = None
                     if link.embed:
                         asset = (
-                            self.resolve_relative_asset(rec.path, link.target) if link.relative else self.resolve_asset(link.target)
+                            self.resolve_relative_asset(rec.path, link.target) if link.relative else self.resolve_servable_asset(link.target)
                         )
-                    if asset and asset.startswith(self.rules.scope) and not any(glob_match(p, asset) for p in self.rules.exclude_globs):
+                    if asset and self._servable(asset):
                         found.add(asset)
             return frozenset(found)
 
@@ -447,7 +470,7 @@ class IndexSnapshot:
         ], len(hits)
 
     def _public_bodies(self) -> dict[str, str]:
-        return self._cached("public-bodies", lambda: {r.path: public_text(r.parsed.body) for r in self.records(public_only=True)})
+        return self._cached("public-bodies", lambda: {r.path: r.parsed.public_text for r in self.records(public_only=True)})
 
     @staticmethod
     def _score(rec: NoteRecord, needle: str, body: str | None = None) -> int:
@@ -636,6 +659,9 @@ class VaultIndex:
 
     def public_assets(self) -> frozenset[str]:
         return self._snapshot.public_assets()
+
+    def resolve_public_asset(self, name: str) -> str | None:
+        return self._snapshot.resolve_public_asset(name)
 
     def outlinks(self, path: str) -> list[str]:
         return self._snapshot.outlinks(path)

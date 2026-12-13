@@ -357,7 +357,9 @@ def _build_parser() -> MarkdownIt:
     md.enable(["table", "strikethrough"])
     md.use(footnote_plugin).use(dollarmath_plugin)
     md.core.ruler.after("inline", "tasklists", _tasklist_rule)
-    md.core.ruler.after("inline", "standard-links", _standard_links_rule)
+    # after footnote_tail: an inline footnote ^[see [x](y.md)] is turned into tokens there, and must be
+    # retargeted like any other text (a private destination must not reach the page as a raw href)
+    md.core.ruler.after("footnote_tail", "standard-links", _standard_links_rule)
     md.inline.ruler.before("link", "wikilink", _wikilink_rule)
     md.block.ruler.before("paragraph", "note_embed", _note_embed_rule, {"alt": ["paragraph"]})
 

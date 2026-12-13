@@ -407,7 +407,6 @@ class GitRepo:
         )
         return self.head()
 
-    _FIELD = "\x1f"
     MAX_HISTORY_FILES = 50
     _LOG_PAGE = 100
     MAX_SCANNED_COMMITS = 2000
@@ -421,14 +420,15 @@ class GitRepo:
         NUL-separated, so file names with quotes, tabs or unicode arrive verbatim; commits are separated by a
         random per-call marker, so nothing a commit message contains can forge a record."""
         marker = f"@@{secrets.token_hex(8)}@@"
+        field = f"@{secrets.token_hex(6)}@"  # random per call too: an author name or subject cannot shift the fields
         out = self._git(
             "-c", "core.quotepath=off", "log", "-z", "--no-merges", "--name-status",
-            f"--format={marker}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s", *args,
+            f"--format={marker}%H{field}%an{field}%aI{field}%s", *args,
         ).stdout
         commits: list[tuple[list[str], list[tuple[str, str, str | None]]]] = []
         for chunk in out.split(marker)[1:]:
             header, _, rest = chunk.partition("\0")
-            fields = (header.split(self._FIELD, 3) + ["", "", "", ""])[:4]
+            fields = (header.split(field, 3) + ["", "", "", ""])[:4]
             tokens = rest.lstrip("\n").split("\0")
             entries: list[tuple[str, str, str | None]] = []
             i = 0

@@ -1,5 +1,7 @@
 """Standard Markdown links through the MCP tools: reading, graph, and move_note (stage 12)."""
 
+import contextlib
+
 import pytest
 
 from tests.integration.test_mcp_server import Harness
@@ -124,3 +126,43 @@ def test_a_link_form_the_rewriter_cannot_edit_is_reported_not_silently_broken(tm
         assert out["links_not_updated"] == ["wiki/escaped.md"] and "by hand" in out["warning"]
         assert harness.ok(t, "obsidian_read_note", path="wiki/refs.md")["content"].endswith("[r]: moved/my_note.md\n")
         assert "[`my_note()`](moved/my_note.md)" in harness.ok(t, "obsidian_read_note", path="wiki/coded.md")["content"]
+
+
+@contextlib.contextmanager
+def moved(root, seed, src, dst, *, dirty: dict[str, str] | None = None):
+    root.mkdir(parents=True, exist_ok=True)
+    harness = Harness(root, seed=seed)
+    with harness.client:
+        t = harness.token(scopes=("read", "write"))
+        for rel, text in (dirty or {}).items():
+            (harness.work / rel).write_text(text, encoding="utf-8")  # uncommitted work
+        yield harness, t, harness.ok(t, "obsidian_move_note", src=src, dst=dst, confirm_public=True)
+
+
+def test_the_moved_notes_own_links_are_checked_too(tmp_path):
+    seed = {"a/n.md": "[ok](other.md) and [deep [b [c]]](other.md)\n", "a/other.md": "# Other\n"}
+    with moved(tmp_path, seed, "a/n.md", "b/n.md") as (harness, t, out):
+        assert out["links_not_updated"] == ["b/n.md"] and "by hand" in out["warning"], "a nested-bracket link in the moved note cannot be rewritten"
+        assert "[ok](../a/other.md)" in harness.ok(t, "obsidian_read_note", path="b/n.md")["content"], "the one that can be, was"
+
+
+def test_moving_a_note_into_the_folder_of_its_linkers_is_not_reported_as_a_failure(tmp_path):
+    seed = {"x.md": "# X\n", "wiki/l.md": "[t](../x.md)\n", "wiki/m.md": "[t](x.md)\n"}
+    with moved(tmp_path, seed, "x.md", "wiki/x.md") as (harness, t, out):
+        assert "links_not_updated" not in out and "warning" not in out, out
+        assert harness.ok(t, "obsidian_read_note", path="wiki/x.md")["backlinks"] == ["wiki/l.md", "wiki/m.md"]
+
+
+@pytest.mark.parametrize("dst", ["wiki/re:view.md", "wiki/Q&A.md"])
+def test_a_name_with_a_colon_or_an_ampersand_keeps_its_links_working(tmp_path, dst):
+    seed = {"wiki/t.md": "# T\n", "wiki/l.md": "[x](t.md)\n"}
+    with moved(tmp_path, seed, "wiki/t.md", dst) as (harness, t, out):
+        assert out["links_updated"] == ["wiki/l.md"] and "links_not_updated" not in out
+        assert harness.ok(t, "obsidian_read_note", path=dst)["backlinks"] == ["wiki/l.md"]
+
+
+def test_a_note_with_uncommitted_work_is_listed_as_skipped_not_as_unrewritable(tmp_path):
+    seed = {"wiki/t.md": "# T\n", "wiki/l.md": "[a](t.md) [deep [b [c]]](t.md)\n"}
+    dirty = {"wiki/l.md": "[a](t.md) [deep [b [c]]](t.md)\nuncommitted\n"}
+    with moved(tmp_path, seed, "wiki/t.md", "wiki/u.md", dirty=dirty) as (_harness, _t, out):
+        assert out["links_skipped_uncommitted"] == ["wiki/l.md"] and "links_not_updated" not in out

@@ -92,3 +92,79 @@ def test_a_rules_edit_that_adds_a_broad_include_still_publishes_only_inside_the_
     (tmp_path / "wiki" / "t.md").write_text("# T\n", encoding="utf-8")
     snap = VaultIndex.build(tmp_path, broad).snapshot()
     assert [r.path for r in snap.records(public_only=True)] == ["wiki/t.md"]
+
+
+# --- public search reads the text the page shows, nothing else ------------------------------------------------------------------
+def _wiki(tmp_path, body: str):
+    for rel, text in {"wiki/page.md": body, "raw/quokka-salary.md": "# Zebra Merger Plan\n", "raw/secret.png": "x"}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    return VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+
+
+HIDING_FORMS = [
+    "[details](../raw/quokka-salary.md)",
+    "[a [b] c](../raw/quokka-salary.md)",
+    "[the\nplan](../raw/quokka-salary.md)",
+    "[a \\] b](../raw/quokka-salary.md)",
+    "[p](\n../raw/quokka-salary.md)",
+    "[![alt](img/ok.png)](../raw/quokka-salary.md)",
+    "[details](../raw/quokka-salary.md (the title))",
+    "> [r]: ../raw/quokka-salary.md",
+    "- item\n\n    [r]: ../raw/quokka-salary.md",
+    "[r]:\n../raw/quokka-salary.md",
+    "[r\nx]: ../raw/quokka-salary.md",
+    "[x][r]\n\n[r]: ../raw/quokka-salary.md \"quokka-salary\"",
+    "[[raw/quokka-salary|numbers]]",
+    "[[Zebra Merger Plan|the plan]]",
+    "![[raw/quokka-salary|numbers]]",
+    "[a very long link text " + "x" * 400 + "](../raw/quokka-salary.md)",
+]
+
+
+@pytest.mark.parametrize("body", HIDING_FORMS)
+def test_public_search_cannot_find_or_quote_what_a_page_renders_away(tmp_path, body):
+    snap = _wiki(tmp_path, f"# Page\nintro words\n\n{body}\n")
+    for needle in ("quokka", "salary", "raw/", "zebra", "merger"):
+        assert snap.search(needle, public_only=True) == [], (needle, body)
+    snippets = " ".join(hit["snippet"] for hit in snap.search("intro", public_only=True))
+    assert "quokka" not in snippets and "../raw" not in snippets
+    owner = {h["path"] for h in snap.search("quokka", public_only=False)}
+    assert "raw/quokka-salary.md" in owner, "the owner (MCP) sees the whole vault"
+    if "[[" not in body:
+        assert "wiki/page.md" in owner, "and finds the page that links there by the destination text"
+
+
+def test_public_search_does_find_the_visible_text_of_links_aliases_footnotes_code_and_tables(tmp_path):
+    body = (
+        "# Page\n[linktext](../raw/quokka-salary.md) [[Zebra Merger Plan|visiblealias]]\n\n"
+        "Footnote ref[^1] and inline^[inlinefootnoteword].\n\n[^1]: footnotevisibleword here\n\n"
+        "```\ncodevisibleword\n```\n\n| a | b |\n|---|---|\n| tablevisibleword | c |\n\n$mathvisibleword$\n"
+    )
+    snap = _wiki(tmp_path, body)
+    for word in ("linktext", "visiblealias", "footnotevisibleword", "inlinefootnoteword", "codevisibleword", "tablevisibleword", "mathvisibleword"):
+        assert [h["path"] for h in snap.search(word, public_only=True)] == ["wiki/page.md"], word
+
+
+def test_a_note_too_large_to_read_with_the_parser_is_searchable_by_title_only_in_public(tmp_path):
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS
+
+    snap = _wiki(tmp_path, "# Huge title\n" + "bodyword " * (MAX_TOKEN_PARSE_CHARS // 9 + 10) + "\n[x](../raw/quokka-salary.md)\n")
+    assert snap.search("bodyword", public_only=True) == [], "fails closed: the page text is not read, so not searchable"
+    assert [h["path"] for h in snap.search("huge", public_only=True)] == ["wiki/page.md"]
+    assert [h["path"] for h in snap.search("bodyword", public_only=False)] == ["wiki/page.md"], "the owner still sees everything"
+
+
+def test_an_extractor_follows_the_renderer_around_wikilinks(tmp_path):
+    from obsidian_share.vault.parser import parse_note
+
+    for body in ("[[Note]](x.md)", "[[[a]]](x.md)", "[see [[W]] here](x.md)", "![[a]](../secret/plan.png)"):
+        assert [l.target for l in parse_note(body).links if l.relative] == [], body
+    assert [l.target for l in parse_note("[[r]]\n\n[r]: x.md").links if l.relative] == []
+    assert [l.target for l in parse_note("[x](x.md) and [[Note]]").links if l.relative] == ["x.md"]
+
+
+def test_a_link_inside_an_inline_footnote_does_not_leak_its_destination_into_the_page(tmp_path):
+    snap = _wiki(tmp_path, "# Page\ntext^[see [details](../raw/quokka-salary.md) ![scan](../raw/secret.png)] more\n")
+    html = render_markdown("text^[see [details](../raw/quokka-salary.md) ![scan](../raw/secret.png)] more", context_for(snap, public_only=True), current_path="wiki/page.md").html
+    assert "quokka" not in html and "secret.png" not in html and "<img" not in html and "href=" not in html.replace('href="#', "")

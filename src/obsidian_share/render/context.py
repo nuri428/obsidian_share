@@ -28,7 +28,7 @@ def context_for(
 
     return RenderContext(
         resolve_note=lambda target: index.resolve_link(target, public_only=public_only),
-        resolve_asset=lambda name: only_public(index.resolve_asset(name)),
+        resolve_asset=(lambda name: index.resolve_public_asset(name)) if public_only else index.resolve_asset,
         is_public=is_public,
         read_note=read_note,
         public_only=public_only,
