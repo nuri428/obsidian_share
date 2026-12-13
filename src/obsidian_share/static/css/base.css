@@ -31,7 +31,9 @@ a:hover { text-decoration: underline; }
 .content { padding: 1.5rem clamp(1rem, 4vw, 3rem); min-width: 0; }
 .footer { padding: 1rem; text-align: center; border-top: 1px solid var(--border); }
 
-.graph { width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.graph { width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--graph-bg, var(--surface)); overflow: hidden; }
+html[data-mode="light"] .graph { --graph-bg: #f5f1e8; }   /* paper */
+html[data-mode="dark"] .graph { --graph-bg: #14161b; }
 .graph-full { height: calc(100vh - 9rem); min-height: 22rem; }
 .graph-local { height: 14rem; }
 .graph.empty::after { content: "표시할 연결이 없습니다"; display: grid; place-items: center; height: 100%; color: var(--muted); }
