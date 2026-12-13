@@ -24,6 +24,10 @@ NAV = (
 # Flash messages are chosen by a whitelisted code in the query string, never echoed text.
 NOTICES = {
     "created": "볼트를 만들었습니다",
+    "created_scaffolded": "볼트를 만들고 LLM 위키 시작 템플릿(index, log, SCHEMA, raw)을 커밋했습니다. SCHEMA.md를 에이전트에게 먼저 읽히세요",
+    "created_scaffold_skipped_not_empty": "볼트를 만들었습니다. 이미 노트가 있는 볼트라서 시작 템플릿은 만들지 않았습니다 (기존 내용을 덮어쓰지 않기 위해서)",
+    "created_scaffold_skipped_read_only": "볼트를 만들었습니다. 서버가 수정할 수 없는 볼트(읽기 전용)라서 시작 템플릿은 만들지 못했습니다",
+    "created_scaffold_failed": "볼트를 만들었지만 시작 템플릿을 쓰지 못했습니다. 서버 로그를 확인하세요",
     "rules_saved": "공개 규칙을 저장하고 공개 사이트에 즉시 반영했습니다",
     "sync_saved": "동기화 설정을 저장하고 적용했습니다",
     "source_saved": "소스 설정을 저장했습니다",

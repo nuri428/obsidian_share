@@ -24,6 +24,7 @@ from obsidian_share.admin.vault_admin import VaultAdmin
 from obsidian_share.core.slug import SlugError, validate_slug
 from obsidian_share.db.mapping import rules_of, sync_of
 from obsidian_share.sync.repo import validate_branch
+from obsidian_share.vault.profiles import PROFILES, profile_for
 from obsidian_share.web.admin.deps import check_csrf, request_ip, require_roles
 from obsidian_share.web.admin.pages import render
 
@@ -81,7 +82,7 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
         runtime = registry.get(slug)
         return render(
             templates, state, request, "admin/vault_detail.html", session=session, status_code=status,
-            row=row, v=values, errors=errors or [], preview=preview, connection=connection,
+            row=row, v=values, errors=errors or [], preview=preview, connection=connection, profile=profile_for(row.kind),
             status=runtime.status() if runtime else None, failure=registry.failures().get(slug),
             extra_warnings=warnings, credential_source=registry.credential_source(config, row.git_url),
             has_stored_credential=bool(row.credential_enc), is_admin=session.role == "admin",
@@ -100,7 +101,8 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
 
     @router.get("/admin/vaults/new", include_in_schema=False)
     def vault_new(request: Request, session: SessionInfo = Depends(ADMIN_ONLY)) -> Response:
-        return render(templates, state, request, "admin/vault_new.html", session=session, errors=[], v={"source_type": "local", "branch": "main"})
+        return render(templates, state, request, "admin/vault_new.html", session=session, errors=[], profiles=PROFILES.values(),
+                      v={"source_type": "local", "branch": "main", "kind": "obsidian", "wiki_dir": "wiki", "private_tags": "private"})
 
     @router.post("/admin/vaults", include_in_schema=False)
     async def vault_create(request: Request, session: SessionInfo = Depends(ADMIN_ONLY)) -> Response:
@@ -109,14 +111,14 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
 
         def again(errors: list[str]) -> Response:
             return render(templates, state, request, "admin/vault_new.html", session=session, status_code=400, errors=errors,
-                          v={k: v for k, v in form.items() if k not in {"csrf_token", "credential"}})
+                          profiles=PROFILES.values(), v={k: v for k, v in form.items() if k not in {"csrf_token", "credential"}})
 
         try:
             data = parse_create(form, url_validator=registry.url_validator)
-            await admin.create(data, actor=session.username, ip=request_ip(request))
+            notice = await admin.create(data, actor=session.username, ip=request_ip(request))
         except FormError as exc:
             return again(exc.errors)
-        return _redirect(data.slug, "created")
+        return _redirect(data.slug, notice)
 
     # ---- detail ----------------------------------------------------------------------------------------
     @router.get("/admin/vaults/{slug}", include_in_schema=False)

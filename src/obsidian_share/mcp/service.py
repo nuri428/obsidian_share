@@ -143,6 +143,7 @@ class NoteService:
             status = runtime.status()
             rows.append({
                 "slug": slug, "name": status.name, "notes": status.notes,
+                "kind": runtime.config.kind, "wiki_dir": runtime.config.wiki_dir if runtime.config.kind == "llm_wiki" else None,
                 "default": slug == self._registry.default_slug,
                 "writable": "write" in info.scopes and status.read_only_reason is None,
                 "read_only_reason": status.read_only_reason,
@@ -232,6 +233,7 @@ class NoteService:
         sync = status.sync
         return {
             "slug": status.slug, "name": status.name, "notes": status.notes,
+            "kind": runtime.config.kind, "wiki_dir": runtime.config.wiki_dir if runtime.config.kind == "llm_wiki" else None,
             "writable": status.read_only_reason is None, "read_only_reason": status.read_only_reason,
             "warnings": list(status.warnings),
             "sync": None if sync is None else {

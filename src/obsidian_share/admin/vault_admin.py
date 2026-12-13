@@ -19,8 +19,11 @@ from obsidian_share.admin.state import AdminState
 from obsidian_share.db.mapping import row_to_config, rules_of, sync_of, write_rules, write_sync
 from obsidian_share.db.models import Vault
 from obsidian_share.db.session import rows_affected
+from obsidian_share.mcp.notes import atomic_write
 from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.vault.config import VaultConfig
+from obsidian_share.vault.paths import resolve_in_vault
+from obsidian_share.vault.profiles import profile_for
 from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.source import SourceError
 from obsidian_share.vault.visibility import PublishRules
@@ -52,10 +55,14 @@ class VaultAdmin:
         self._state.audit.record(actor, action, target=slug, detail=detail or None, ip=ip)
 
     # ---- create ------------------------------------------------------------------------------
-    async def create(self, data: CreateInput, *, actor: str, ip: str) -> None:
+    async def create(self, data: CreateInput, *, actor: str, ip: str) -> str:
+        """Create a vault. Returns the notice code for the page the administrator lands on."""
+        profile = profile_for(data.kind)
         config = VaultConfig(
             slug=data.slug, name=data.name, source_type=data.source_type, local_path=data.local_path,
             git_url=data.git_url, branch=data.branch, credential_db_value=data.credential,
+            rules=profile.default_rules(wiki_dir=data.wiki_dir, private_tags=data.private_tags),
+            kind=data.kind, wiki_dir=data.wiki_dir,
         )
         try:
             await self.registry.add(config)
@@ -71,15 +78,48 @@ class VaultAdmin:
         if data.is_default:
             await asyncio.to_thread(self._mark_default, data.slug)
             self.registry.set_default(data.slug)
-        self._audit(actor, "vault.created", data.slug, ip, source_type=data.source_type, credential=bool(data.credential))
+        outcome = await self._scaffold(data) if data.scaffold else None
+        self._audit(
+            actor, "vault.created", data.slug, ip, source_type=data.source_type, credential=bool(data.credential),
+            kind=data.kind, scaffold=outcome,
+        )
+        return "created" if outcome is None else f"created_{outcome}"
+
+    async def _scaffold(self, data: CreateInput) -> str:
+        """Write the starter template, but only into a vault the server may modify AND that has no notes:
+        an existing vault must never be overwritten or mixed with template files."""
+        runtime = self.registry.get(data.slug)
+        if runtime is None or runtime.worker is None:
+            return "scaffold_skipped_read_only"
+        if runtime.index.snapshot().records():
+            return "scaffold_skipped_not_empty"
+        files = profile_for(data.kind).scaffold(wiki_dir=data.wiki_dir, private_tags=data.private_tags)
+        written: list[str] = []
+
+        def write() -> None:
+            for rel, text in files.items():
+                atomic_write(runtime.root, rel, text.encode("utf-8"))
+                written.append(rel)
+
+        def rollback() -> None:
+            for rel in written:
+                resolve_in_vault(runtime.root, rel).unlink(missing_ok=True)
+
+        try:
+            await asyncio.to_thread(runtime.commit, list(files), "chore: scaffold LLM wiki", write=write, rollback=rollback)
+        except Exception:
+            log.exception("vault %s: could not write the starter template", data.slug)
+            return "scaffold_failed"
+        return "scaffolded"
 
     def _insert(self, config: VaultConfig, data: CreateInput) -> None:
         row = Vault(
             slug=config.slug, name=config.name, source_type=config.source_type,
             local_path=str(config.local_path) if config.local_path else None, git_url=config.git_url,
-            branch=config.branch, remote=config.remote,
+            branch=config.branch, remote=config.remote, kind=config.kind, wiki_dir=config.wiki_dir,
             credential_enc=self._state.box.encrypt(data.credential) if data.credential else None,
         )
+        write_rules(row, config.rules)
         with self._state.sessions() as session:
             session.add(row)
             session.commit()

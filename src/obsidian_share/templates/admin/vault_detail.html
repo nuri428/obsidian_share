@@ -4,6 +4,7 @@
 {% block content %}
 <p class="small"><a href="/admin/vaults">← 볼트 목록</a></p>
 <h1>{{ row.name }} <span class="muted small">({{ row.slug }})</span></h1>
+<p class="muted small">{{ profile.label }}{% if row.kind == 'llm_wiki' %} · 공개 폴더 <code>{{ row.wiki_dir }}/</code> · 비공개 태그 {{ row.private_tags|join(', ') }}{% endif %}</p>
 {{ notice_box(notice) }}{{ errors_box(errors) }}
 
 <section class="card">

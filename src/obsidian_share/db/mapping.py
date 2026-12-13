@@ -61,6 +61,8 @@ def row_to_config(row: Vault, box: SecretBox) -> tuple[VaultConfig, tuple[str, .
         rules=rules_of(row),
         sync=sync_of(row),
         credential_db_value=credential,
+        kind=row.kind,
+        wiki_dir=row.wiki_dir,
     )
     return config, warnings
 

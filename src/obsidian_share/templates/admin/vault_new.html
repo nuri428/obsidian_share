@@ -11,6 +11,21 @@
       <input name="slug" value="{{ v.slug or '' }}" required maxlength="41" pattern="[a-z0-9][a-z0-9-]*">
     </label>
     <label>표시 이름 <input name="name" value="{{ v.name or '' }}" required maxlength="100"></label>
+    <label>볼트 종류
+      <select name="kind">
+        {% for p in profiles %}<option value="{{ p.kind }}" {{ 'selected' if (v.kind or 'obsidian') == p.kind }}>{{ p.label }}: {{ p.description }}</option>{% endfor %}
+      </select>
+    </label>
+    <fieldset>
+      <legend>LLM 위키 옵션 (종류가 'LLM 위키'일 때만 쓰입니다)</legend>
+      <label>위키 폴더 (이 폴더 안의 페이지만 공개됩니다)
+        <input name="wiki_dir" value="{{ v.wiki_dir or 'wiki' }}" maxlength="100">
+      </label>
+      <label>비공개 태그 (쉼표로 구분. 이 태그가 붙은 페이지는 위키 폴더 안에서도 비공개입니다)
+        <input name="private_tags" value="{{ v.private_tags or 'private' }}" maxlength="300">
+      </label>
+      <label class="check"><input type="checkbox" name="scaffold" {{ 'checked' if v.scaffold }}> 시작 템플릿 만들기 (index.md, log.md, SCHEMA.md, raw/. 노트가 하나도 없는 쓰기 가능한 볼트에만)</label>
+    </fieldset>
     <label>소스 종류
       <select name="source_type">
         <option value="local" {{ 'selected' if v.source_type != 'clone' }}>이미 있는 폴더 사용 (제자리 채택)</option>

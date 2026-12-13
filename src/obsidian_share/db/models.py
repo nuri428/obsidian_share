@@ -122,6 +122,7 @@ class Vault(Base):
         CheckConstraint("source_type IN ('local', 'clone')", name="ck_vaults_source_type"),
         CheckConstraint("default_policy IN ('opt_in', 'opt_out')", name="ck_vaults_policy"),
         CheckConstraint("sync_owner IN ('server', 'external')", name="ck_vaults_sync_owner"),
+        CheckConstraint("kind IN ('obsidian', 'llm_wiki')", name="ck_vaults_kind"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -146,6 +147,10 @@ class Vault(Base):
     max_delete_ratio: Mapped[float] = mapped_column(Float, default=0.5)
     min_files_for_delete_guard: Mapped[int] = mapped_column(Integer, default=10)
     watch_external: Mapped[bool] = mapped_column(Boolean, default=False, server_default=expression.false())
+
+    # vault kind (see vault/profiles.py) and, for an llm_wiki, the folder that is published
+    kind: Mapped[str] = mapped_column(String(16), default="obsidian", server_default="obsidian")
+    wiki_dir: Mapped[str] = mapped_column(String(100), default="wiki", server_default="wiki")
 
     default_policy: Mapped[str] = mapped_column(String(8), default="opt_in")
     frontmatter_keys: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["publish"])

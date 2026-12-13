@@ -8,6 +8,7 @@ from pathlib import Path
 from obsidian_share.core.slug import validate_slug
 from obsidian_share.sync.repo import validate_branch
 from obsidian_share.sync.settings import SyncSettings
+from obsidian_share.vault.profiles import DEFAULT_WIKI_DIR, profile_for, validate_wiki_dir
 from obsidian_share.vault.visibility import PublishRules
 
 SOURCE_TYPES = ("local", "clone")
@@ -27,9 +28,13 @@ class VaultConfig:
     rules: PublishRules = field(default_factory=PublishRules)
     sync: SyncSettings = field(default_factory=SyncSettings)
     credential_db_value: str | None = field(default=None, repr=False)
+    kind: str = "obsidian"  # see vault/profiles.py
+    wiki_dir: str = DEFAULT_WIKI_DIR  # the folder an llm_wiki publishes
 
     def __post_init__(self) -> None:
         validate_slug(self.slug)
+        profile_for(self.kind)
+        validate_wiki_dir(self.wiki_dir)
         validate_branch(self.branch)
         if self.source_type not in SOURCE_TYPES:
             raise ValueError(f"source_type must be one of {SOURCE_TYPES}")

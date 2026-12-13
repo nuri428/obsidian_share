@@ -18,6 +18,13 @@ from obsidian_share.core.slug import SlugError, validate_slug
 from obsidian_share.sync.gitcmd import validate_remote_url
 from obsidian_share.sync.repo import validate_branch
 from obsidian_share.sync.settings import SYNC_OWNERS, SyncSettings
+from obsidian_share.vault.profiles import (
+    DEFAULT_PRIVATE_TAGS,
+    DEFAULT_WIKI_DIR,
+    KINDS,
+    ProfileError,
+    validate_wiki_dir,
+)
 from obsidian_share.vault.visibility import PublishRules
 from obsidian_share.web.site import THEME_PRESETS
 
@@ -82,6 +89,13 @@ def _glob_errors(items: list[str], label: str) -> list[str]:
     return [f"{label}: '{g[:40]}' 은(는) 볼트 기준 상대 경로여야 합니다 (절대 경로, '..' 불가)" for g in bad]
 
 
+def parse_tags(text: str, label: str) -> list[str]:
+    raw = parse_list(text.replace("#", ""), limit=MAX_TAGS, max_len=50, label=label)
+    if any(not _TAG.fullmatch(t) for t in raw):
+        raise FormError([f"{label}에는 글자, 숫자, '_', '-', '/'만 쓸 수 있습니다"])
+    return raw
+
+
 # ---- publish rules -------------------------------------------------------------------------------
 def widening(old: PublishRules, new: PublishRules) -> list[str]:
     """What ``new`` publishes beyond ``old`` (now or for future notes). Only administrators may do this:
@@ -115,14 +129,8 @@ def parse_rules(form: Form, *, current: PublishRules, is_admin: bool) -> Publish
     if isinstance(keys, list) and (not keys or any(not _KEY.fullmatch(k) for k in keys)):
         errors.append("frontmatter 키는 영문, 숫자, '_', '-'로 된 1개 이상의 이름이어야 합니다")
 
-    def tags(field: str, label: str) -> list[str]:
-        raw = parse_list(_text(form, field).replace("#", ""), limit=MAX_TAGS, max_len=50, label=label)
-        if any(not _TAG.fullmatch(t) for t in raw):
-            raise FormError([f"{label}에는 글자, 숫자, '_', '-', '/'만 쓸 수 있습니다"])
-        return raw
-
-    public_tags = _collect(errors, lambda: tags("public_tags", "공개 태그"), [])
-    private_tags = _collect(errors, lambda: tags("private_tags", "비공개 태그"), [])
+    public_tags = _collect(errors, lambda: parse_tags(_text(form, "public_tags"), "공개 태그"), [])
+    private_tags = _collect(errors, lambda: parse_tags(_text(form, "private_tags"), "비공개 태그"), [])
     include = _collect(errors, lambda: parse_list(_text(form, "include_globs"), limit=MAX_GLOBS, max_len=MAX_GLOB_LEN, label="공개 경로 패턴"), [])
     exclude = _collect(errors, lambda: parse_list(_text(form, "exclude_globs"), limit=MAX_GLOBS, max_len=MAX_GLOB_LEN, label="제외 경로 패턴"), [])
     if isinstance(include, list):
@@ -229,6 +237,10 @@ class CreateInput:
     branch: str
     credential: str | None
     is_default: bool
+    kind: str = "obsidian"
+    wiki_dir: str = DEFAULT_WIKI_DIR
+    private_tags: tuple[str, ...] = DEFAULT_PRIVATE_TAGS
+    scaffold: bool = False
 
 
 def parse_git_url(raw: str, errors: list[str], validator: Callable[[str], str]) -> str | None:
@@ -277,6 +289,24 @@ def parse_create(form: Form, *, url_validator: Callable[[str], str] = validate_r
     credential = _text(form, "credential").strip() or None
     if credential is not None and (len(credential) > 500 or _CONTROL.search(credential)):
         errors.append("접근 토큰 형식이 올바르지 않습니다")
+    kind = _text(form, "kind").strip() or "obsidian"
+    wiki_dir, private_tags = DEFAULT_WIKI_DIR, DEFAULT_PRIVATE_TAGS
+    if kind not in KINDS:
+        errors.append("볼트 종류가 올바르지 않습니다")
+    elif kind == "llm_wiki":
+        try:
+            wiki_dir = validate_wiki_dir(_text(form, "wiki_dir") or DEFAULT_WIKI_DIR)
+        except ProfileError as exc:
+            errors.append(str(exc))
+        raw_tags = ",".join(DEFAULT_PRIVATE_TAGS) if "private_tags" not in form else _text(form, "private_tags")
+        tags = _collect(errors, lambda: parse_tags(raw_tags, "비공개 태그"), [])
+        if isinstance(tags, list):
+            if not tags:
+                errors.append("비공개 태그는 하나 이상 필요합니다 (위키 폴더 안에서 비공개로 남길 페이지를 표시하는 데 씁니다)")
+            private_tags = tuple(tags)
     if errors:
         raise FormError(errors)
-    return CreateInput(slug, name, source_type, local_path, git_url, branch, credential, _checked(form, "is_default"))
+    return CreateInput(
+        slug, name, source_type, local_path, git_url, branch, credential, _checked(form, "is_default"),
+        kind=kind, wiki_dir=wiki_dir, private_tags=private_tags, scaffold=kind == "llm_wiki" and _checked(form, "scaffold"),
+    )

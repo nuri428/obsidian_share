@@ -29,6 +29,23 @@ def still(condition: Callable[[], bool], seconds: float = 2.0) -> bool:
     return not wait_for(condition, timeout=seconds)
 
 
+def arm(root: Path, index: VaultIndex) -> None:
+    """Wait until the OS watcher really delivers events (a fixed sleep races with how long arming takes under
+    load), then remove the probe notes again."""
+    probes: list[str] = []
+    for n in range(60):
+        name = f"probe-{n}.md"
+        probes.append(name)
+        (root / name).write_text(PUBLIC, encoding="utf-8")
+        if wait_for(lambda name=name: index.snapshot().get(name) is not None, timeout=0.8):
+            break
+    else:
+        raise AssertionError("the file watcher never delivered an event")
+    for name in probes:
+        (root / name).unlink(missing_ok=True)
+    assert wait_for(lambda: all(index.snapshot().get(n) is None for n in probes), timeout=8.0)
+
+
 @pytest.fixture
 def vault(tmp_path: Path):
     root = tmp_path / "vault"
@@ -37,7 +54,7 @@ def vault(tmp_path: Path):
     index = VaultIndex.build(root, PublishRules())
     watcher = TreeWatcher(root, index, label="test", debounce_ms=150)
     watcher.start()
-    time.sleep(0.4)  # the OS watcher needs a moment to arm before the first write
+    arm(root, index)
     yield root, index, watcher
     watcher.stop()
 
@@ -159,7 +176,7 @@ def test_after_stop_nothing_is_indexed_any_more(tmp_path):
     index = VaultIndex.build(root, PublishRules())
     watcher = TreeWatcher(root, index, label="s", debounce_ms=150)
     watcher.start()
-    time.sleep(0.4)
+    arm(root, index)
     (root / "while-running.md").write_text(PUBLIC, encoding="utf-8")
     assert wait_for(lambda: has(index, "while-running.md"))
     watcher.stop()
