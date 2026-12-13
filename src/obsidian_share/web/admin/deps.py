@@ -20,6 +20,10 @@ class LoginRequired(Exception):
     """Raised by dependencies; the app turns it into a redirect to the login page."""
 
 
+class PasswordChangeRequired(Exception):
+    """The account has an admin-set temporary password; only the account page and logout are open."""
+
+
 def admin_state(request: Request) -> AdminState:
     state: AdminState = request.app.state.admin
     return state
@@ -41,10 +45,17 @@ def current_session(request: Request) -> SessionInfo | None:
     return admin_state(request).auth.resolve_session(cookie) if cookie else None
 
 
-def require_session(request: Request) -> SessionInfo:
+def require_session_even_if_password_must_change(request: Request) -> SessionInfo:
     session = current_session(request)
     if session is None:
         raise LoginRequired
+    return session
+
+
+def require_session(request: Request) -> SessionInfo:
+    session = require_session_even_if_password_must_change(request)
+    if session.must_change_password:
+        raise PasswordChangeRequired
     return session
 
 

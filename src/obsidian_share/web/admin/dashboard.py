@@ -21,6 +21,8 @@ def build_dashboard_router(state: AdminState, templates: Jinja2Templates) -> API
         session = current_session(request)
         if session is None:
             return RedirectResponse("/admin/setup" if state.setup_open() else "/admin/login", status_code=303)
+        if session.must_change_password:
+            return RedirectResponse("/admin/account?must=1", status_code=303)
         registry = state.registry
         vaults = registry.status() if registry else []
         failures = registry.failures() if registry else {}

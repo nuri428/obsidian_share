@@ -15,6 +15,9 @@ NAV = (
     ("/admin/", "대시보드", ("admin", "operator")),
     ("/admin/vaults", "볼트", ("admin", "operator")),
     ("/admin/theme", "테마", ("admin", "operator")),
+    ("/admin/tokens", "MCP 토큰", ("admin", "operator")),
+    ("/admin/users", "사용자", ("admin",)),
+    ("/admin/audit", "감사 로그", ("admin",)),
     ("/admin/account", "내 계정", ("admin", "operator")),
 )
 
@@ -32,6 +35,14 @@ NOTICES = {
     "read_only": "읽기 전용 볼트라서 동기화할 수 없습니다",
     "deleted": "볼트를 삭제했습니다 (디스크의 노트 파일은 그대로 남아 있습니다)",
     "theme_saved": "테마를 저장했습니다",
+    "user_created": "사용자를 만들었습니다. 첫 로그인 때 비밀번호를 바꾸게 됩니다",
+    "role_changed": "역할을 바꾸고 해당 사용자의 세션을 모두 종료했습니다",
+    "user_activated": "사용자를 활성화했습니다",
+    "user_deactivated": "사용자를 비활성화하고 세션을 종료했습니다 (이 사용자의 토큰도 즉시 무효입니다)",
+    "password_reset": "임시 비밀번호를 설정했습니다. 해당 사용자는 다음 로그인 때 바꿔야 합니다",
+    "user_deleted": "사용자와 그 토큰을 삭제했습니다",
+    "token_revoked": "토큰을 폐기했습니다",
+    "others_logged_out": "다른 기기의 세션을 모두 종료했습니다",
 }
 
 

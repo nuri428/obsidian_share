@@ -2,6 +2,8 @@
 {% block title %}내 계정{% endblock %}
 {% block content %}
 <h1>내 계정</h1>
+{% if must %}<p class="alert error" role="alert">관리자가 정해 준 임시 비밀번호로 로그인했습니다. 계속하려면 먼저 비밀번호를 바꿔야 합니다.</p>{% endif %}
+{% import "admin/_macros.html" as m %}{{ m.notice_box(notice) }}
 <section class="card narrow">
   <h2>비밀번호 변경</h2>
   {% if changed %}<p class="alert ok" role="status">비밀번호를 변경했습니다. 다른 기기의 세션은 모두 종료되었습니다.</p>{% endif %}
@@ -20,4 +22,14 @@
     <button class="btn primary" type="submit">변경</button>
   </form>
 </section>
+{% if not must %}
+<section class="card narrow">
+  <h2>다른 기기에서 로그아웃</h2>
+  <p class="muted small">이 브라우저를 제외한 모든 세션을 종료합니다.</p>
+  <form method="post" action="/admin/account/logout-others">
+    <input type="hidden" name="csrf_token" value="{{ session.csrf_token }}">
+    <button class="btn" type="submit">다른 세션 모두 종료</button>
+  </form>
+</section>
+{% endif %}
 {% endblock %}

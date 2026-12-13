@@ -1,0 +1,61 @@
+{% extends "admin/base.html" %}
+{% import "admin/_macros.html" as m %}
+{% block title %}MCP 토큰{% endblock %}
+{% block content %}
+<h1>MCP 토큰</h1>
+{{ m.notice_box(notice) }}{{ m.errors_box(errors) }}
+{% if created %}
+{% set plain = created[0] %}
+<section class="card" role="status">
+  <h2>토큰이 만들어졌습니다</h2>
+  <p class="alert error">이 토큰은 <strong>한 번만</strong> 표시됩니다. 지금 복사해 안전한 곳에 보관하세요. 다시 볼 수 없습니다.</p>
+  <label>토큰 <input readonly value="{{ plain }}" onfocus="this.select()" style="font-family:monospace"></label>
+  <h3>Claude Code</h3>
+  <pre><code>claude mcp add --transport http obsidian {{ mcp_url }} --header "Authorization: Bearer {{ plain }}"</code></pre>
+  <h3>Codex (<code>~/.codex/config.toml</code>)</h3>
+  <pre><code>[mcp_servers.obsidian]
+url = "{{ mcp_url }}"
+bearer_token_env_var = "OBSIDIAN_SHARE_TOKEN"</code></pre>
+  <pre><code>export OBSIDIAN_SHARE_TOKEN="{{ plain }}"</code></pre>
+</section>
+{% endif %}
+<section class="card">
+  <h2>새 토큰</h2>
+  {% if not vault_slugs %}<p class="muted">토큰을 만들려면 먼저 볼트가 있어야 합니다.</p>{% else %}
+  <form method="post" action="/admin/tokens">
+    {{ m.csrf(session) }}
+    <label>이름 (예: claude-laptop) <input name="name" required maxlength="100" value="{{ v.name or '' }}" autocomplete="off"></label>
+    <fieldset><legend>권한</legend>
+      {% for s in scopes %}<label class="check"><input type="checkbox" name="scopes" value="{{ s }}" {% if s in v.scopes %}checked{% endif %}> {{ s }}{% if s == 'write' %} (생성·수정·삭제){% else %} (조회·검색){% endif %}</label>{% endfor %}
+    </fieldset>
+    <fieldset><legend>접근할 볼트 (반드시 선택 · '모든 볼트' 토큰은 없습니다)</legend>
+      {% for slug in vault_slugs %}<label class="check"><input type="checkbox" name="vaults" value="{{ slug }}" {% if slug in v.vaults %}checked{% endif %}> {{ slug }}</label>{% endfor %}
+    </fieldset>
+    <label>만료 (일, 비우면 만료 없음, 최대 {{ max_days }}) <input name="expires_in_days" inputmode="numeric" maxlength="5" value="{{ v.expires_in_days }}"></label>
+    <button class="btn primary" type="submit">토큰 발급</button>
+  </form>
+  <p class="muted small">MCP는 공개/비공개와 상관없이 선택한 볼트의 모든 노트를 읽고 쓸 수 있습니다. 필요한 최소 권한만 주세요.</p>
+  {% endif %}
+</section>
+<section class="card">
+  <h2>{{ "전체 토큰" if session.role == "admin" else "내 토큰" }} {{ tokens|length }}개</h2>
+  <table class="table">
+    <thead><tr><th>이름</th><th>접두사</th><th>소유자</th><th>권한</th><th>볼트</th><th>만료</th><th>마지막 사용</th><th>상태</th><th></th></tr></thead>
+    <tbody>
+    {% for t in tokens %}
+      <tr>
+        <td>{{ t.name }}</td><td><code>{{ t.prefix }}…</code></td><td>{{ t.owner }}</td>
+        <td>{{ t.scopes|join(", ") }}</td><td>{{ t.vaults|join(", ") }}</td>
+        <td>{{ t.expires_at.strftime("%Y-%m-%d") if t.expires_at else "없음" }}</td>
+        <td>{{ t.last_used_at.strftime("%Y-%m-%d %H:%M") if t.last_used_at else "—" }}</td>
+        <td>{{ {"active": "사용 중", "expired": "만료됨", "revoked": "폐기됨"}[t.status] }}</td>
+        <td>{% if t.status == "active" %}
+          <form method="post" action="/admin/tokens/{{ t.id }}/revoke" class="inline">{{ m.csrf(session) }}<button class="btn danger" type="submit">폐기</button></form>
+        {% endif %}</td>
+      </tr>
+    {% else %}<tr><td colspan="9" class="muted">토큰이 없습니다</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -1,0 +1,64 @@
+{% extends "admin/base.html" %}
+{% import "admin/_macros.html" as m %}
+{% block title %}사용자{% endblock %}
+{% block content %}
+<h1>사용자</h1>
+{{ m.notice_box(notice) }}{{ m.errors_box(errors) }}
+<section class="card">
+  <h2>새 사용자</h2>
+  <form method="post" action="/admin/users">
+    {{ m.csrf(session) }}
+    <label>사용자명 <input name="username" required maxlength="64" value="{{ v.username or '' }}" autocomplete="off"></label>
+    <label>역할
+      <select name="role">{% for r in roles %}<option value="{{ r }}" {% if v.role == r or (not v.role and r == 'operator') %}selected{% endif %}>{{ r }}</option>{% endfor %}</select>
+    </label>
+    <label>임시 비밀번호 (12자 이상, 첫 로그인 때 바꾸게 됩니다)
+      <input type="password" name="password" required minlength="12" maxlength="200" autocomplete="new-password">
+    </label>
+    <button class="btn primary" type="submit">만들기</button>
+  </form>
+  <p class="muted small">admin: 전체 권한 · operator: 볼트 운영과 본인 토큰만 (사용자·감사 로그 접근 불가)</p>
+</section>
+<section class="card">
+  <h2>계정 {{ users|length }}개</h2>
+  <table class="table">
+    <thead><tr><th>사용자명</th><th>역할</th><th>상태</th><th>작업</th></tr></thead>
+    <tbody>
+    {% for u in users %}
+      <tr>
+        <td>{{ u.username }}{% if u.id == session.user_id %} <span class="badge">나</span>{% endif %}{% if u.must_change_password %} <span class="badge">임시 비밀번호</span>{% endif %}</td>
+        <td>{{ u.role }}</td>
+        <td>{{ "활성" if u.is_active else "비활성" }}</td>
+        <td>
+          {% if u.id != session.user_id %}
+          <form method="post" action="/admin/users/{{ u.id }}/role" class="inline">
+            {{ m.csrf(session) }}
+            <select name="role" aria-label="역할">{% for r in roles %}<option value="{{ r }}" {% if u.role == r %}selected{% endif %}>{{ r }}</option>{% endfor %}</select>
+            <button class="btn" type="submit">역할 변경</button>
+          </form>
+          <form method="post" action="/admin/users/{{ u.id }}/active" class="inline">
+            {{ m.csrf(session) }}
+            <input type="hidden" name="active" value="{{ '0' if u.is_active else '1' }}">
+            <button class="btn" type="submit">{{ "비활성화" if u.is_active else "활성화" }}</button>
+          </form>
+          <details>
+            <summary>비밀번호 재설정 · 삭제</summary>
+            <form method="post" action="/admin/users/{{ u.id }}/password">
+              {{ m.csrf(session) }}
+              <label>새 임시 비밀번호 <input type="password" name="password" required minlength="12" maxlength="200" autocomplete="new-password"></label>
+              <button class="btn" type="submit">재설정 (세션 종료)</button>
+            </form>
+            <form method="post" action="/admin/users/{{ u.id }}/delete">
+              {{ m.csrf(session) }}
+              <label>삭제하려면 사용자명 <code>{{ u.username }}</code> 입력 <input name="confirm_username" required maxlength="64" autocomplete="off"></label>
+              <button class="btn danger" type="submit">삭제 (토큰도 함께)</button>
+            </form>
+          </details>
+          {% else %}<span class="muted small">본인 계정은 내 계정 페이지에서 관리합니다</span>{% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

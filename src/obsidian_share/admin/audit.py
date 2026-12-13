@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from obsidian_share.db.models import AuditLog, utcnow
@@ -53,3 +53,19 @@ class AuditService:
     def recent(self, limit: int = 20) -> list[AuditLog]:
         with self._factory() as session:
             return list(session.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)))
+
+    def search(self, *, page: int, per_page: int = 50, action_prefix: str = "") -> tuple[list[AuditLog], int, int]:
+        """(rows, page actually shown, page count). ``page`` is clamped into range."""
+        prefix = action_prefix.strip()[: _MAX["action"]]
+        statement = select(AuditLog)
+        counting = select(func.count()).select_from(AuditLog)
+        if prefix:
+            escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            condition = AuditLog.action.like(escaped + "%", escape="\\")
+            statement, counting = statement.where(condition), counting.where(condition)
+        with self._factory() as session:
+            total = session.scalar(counting) or 0
+            pages = max(1, -(-total // per_page))
+            shown = min(max(page, 1), pages)
+            rows = session.scalars(statement.order_by(AuditLog.id.desc()).limit(per_page).offset((shown - 1) * per_page))
+            return list(rows), shown, pages

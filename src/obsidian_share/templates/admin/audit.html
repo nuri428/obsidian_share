@@ -1,0 +1,26 @@
+{% extends "admin/base.html" %}
+{% block title %}감사 로그{% endblock %}
+{% block content %}
+<h1>감사 로그</h1>
+<form method="get" action="/admin/audit" class="inline">
+  <label>동작 접두사 (예: auth., user., token.) <input name="action" maxlength="64" value="{{ action }}"></label>
+  <button class="btn" type="submit">필터</button>
+</form>
+<table class="table">
+  <thead><tr><th>시각 (UTC)</th><th>주체</th><th>동작</th><th>대상</th><th>IP</th><th>상세</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td>{{ r.at.strftime("%Y-%m-%d %H:%M:%S") }}</td><td>{{ r.actor }}</td><td><code>{{ r.action }}</code></td>
+      <td>{{ r.target or "" }}</td><td>{{ r.ip or "" }}</td><td class="small">{{ r.detail|tojson if r.detail else "" }}</td>
+    </tr>
+  {% else %}<tr><td colspan="6" class="muted">기록이 없습니다</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<nav class="pager" aria-label="페이지">
+  {% if page > 1 %}<a href="/admin/audit?page={{ page - 1 }}&action={{ action|urlencode }}">← 이전</a>{% endif %}
+  <span>{{ page }} / {{ pages }}</span>
+  {% if page < pages %}<a href="/admin/audit?page={{ page + 1 }}&action={{ action|urlencode }}">다음 →</a>{% endif %}
+</nav>
+{% endblock %}

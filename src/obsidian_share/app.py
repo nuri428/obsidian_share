@@ -17,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from obsidian_share.admin.state import AdminState
 from obsidian_share.web.admin import build_admin_router
-from obsidian_share.web.admin.deps import LoginRequired
+from obsidian_share.web.admin.deps import LoginRequired, PasswordChangeRequired
 from obsidian_share.web.public import create_public_router
 from obsidian_share.web.site import SiteProvider
 
@@ -80,6 +80,10 @@ def create_app(
     @app.exception_handler(LoginRequired)
     async def login_required(_request: Request, _exc: LoginRequired) -> Response:
         return RedirectResponse("/admin/login", status_code=303)
+
+    @app.exception_handler(PasswordChangeRequired)
+    async def password_change_required(_request: Request, _exc: PasswordChangeRequired) -> Response:
+        return RedirectResponse("/admin/account?must=1", status_code=303)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:

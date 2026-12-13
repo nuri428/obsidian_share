@@ -45,6 +45,7 @@ class SessionInfo:
     role: str
     csrf_token: str
     session_hash: str
+    must_change_password: bool = False
 
 
 def _clock_serializer(secret: bytes, clock: Callable[[], datetime]) -> URLSafeTimedSerializer:
@@ -198,7 +199,7 @@ class AuthService:
             if now - row.last_seen_at > TOUCH_INTERVAL:
                 row.last_seen_at = now
                 session.commit()
-            return SessionInfo(user.id, user.username, user.role, row.csrf_token, digest)
+            return SessionInfo(user.id, user.username, user.role, row.csrf_token, digest, user.must_change_password)
 
     def logout(self, session_id: str) -> None:
         if not session_id or len(session_id) > 128:
@@ -234,6 +235,7 @@ class AuthService:
             security.validate_password(new, username=user.username)
             user.password_hash = security.hash_password(new)
             user.password_changed_at = self._clock()
+            user.must_change_password = False
             statement = delete(AuthSession).where(AuthSession.user_id == user.id)
             if keep_session:
                 statement = statement.where(AuthSession.id_hash != security.hash_token(keep_session))

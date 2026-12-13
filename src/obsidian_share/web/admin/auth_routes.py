@@ -14,6 +14,7 @@ from obsidian_share.web.admin.deps import (
     current_session,
     request_ip,
     require_session,
+    require_session_even_if_password_must_change,
     session_cookie,
 )
 from obsidian_share.web.admin.pages import render
@@ -116,7 +117,7 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
         return response
 
     @router.post("/admin/logout", include_in_schema=False)
-    def logout(request: Request, session: SessionInfo = Depends(require_session), csrf_token: str = Form("")) -> Response:
+    def logout(request: Request, session: SessionInfo = Depends(require_session_even_if_password_must_change), csrf_token: str = Form("")) -> Response:
         check_csrf(session, csrf_token)
         state.auth.logout(session_cookie(request))
         state.audit.record(session.username, "auth.logout", ip=request_ip(request))
@@ -129,13 +130,15 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
 
     # ---- account ----------------------------------------------------------------------------------
     @router.get("/admin/account", include_in_schema=False)
-    def account(request: Request, session: SessionInfo = Depends(require_session), changed: int = 0) -> Response:
-        return page(request, "admin/account.html", session, changed=bool(changed))
+    def account(
+        request: Request, session: SessionInfo = Depends(require_session_even_if_password_must_change), changed: int = 0
+    ) -> Response:
+        return page(request, "admin/account.html", session, changed=bool(changed), must=session.must_change_password)
 
     @router.post("/admin/account/password", include_in_schema=False)
     def change_password(
         request: Request,
-        session: SessionInfo = Depends(require_session),
+        session: SessionInfo = Depends(require_session_even_if_password_must_change),
         csrf_token: str = Form(""),
         current: str = Form(""),
         new: str = Form(""),
@@ -144,7 +147,7 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
         check_csrf(session, csrf_token)
 
         def again(message: str) -> Response:
-            return page(request, "admin/account.html", session, status_code=400, error=message)
+            return page(request, "admin/account.html", session, status_code=400, error=message, must=session.must_change_password)
 
         if new != confirm:
             return again("새 비밀번호와 확인 값이 일치하지 않습니다.")
@@ -156,5 +159,12 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
             return again(str(exc))
         state.audit.record(session.username, "auth.password_changed", ip=request_ip(request))
         return RedirectResponse("/admin/account?changed=1", status_code=303)
+
+    @router.post("/admin/account/logout-others", include_in_schema=False)
+    def logout_others(request: Request, session: SessionInfo = Depends(require_session), csrf_token: str = Form("")) -> Response:
+        check_csrf(session, csrf_token)
+        state.auth.revoke_user_sessions(session.user_id, keep=session_cookie(request))
+        state.audit.record(session.username, "auth.logout_others", ip=request_ip(request))
+        return RedirectResponse("/admin/account?notice=others_logged_out", status_code=303)
 
     return router
