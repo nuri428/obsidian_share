@@ -7,6 +7,7 @@ mistake can never leak a note.
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
@@ -141,9 +142,13 @@ def _frontmatter_flags(note: ParsedNote, keys: tuple[str, ...]) -> list[bool]:
     ]
 
 
+def _fold(tag: str) -> str:
+    return unicodedata.normalize("NFC", tag).lower()
+
+
 def _matching_tag(note_tags: frozenset[str], wanted: tuple[str, ...]) -> str | None:
-    lowered = {t.lower() for t in note_tags}
-    return next((w for w in wanted if w.lower().lstrip("#") in lowered), None)
+    lowered = {_fold(t) for t in note_tags}
+    return next((w for w in wanted if _fold(w).lstrip("#") in lowered), None)
 
 
 def evaluate(path: str, note: ParsedNote, rules: PublishRules) -> Visibility:

@@ -166,3 +166,24 @@ def test_a_note_with_uncommitted_work_is_listed_as_skipped_not_as_unrewritable(t
     dirty = {"wiki/l.md": "[a](t.md) [deep [b [c]]](t.md)\nuncommitted\n"}
     with moved(tmp_path, seed, "wiki/t.md", "wiki/u.md", dirty=dirty) as (_harness, _t, out):
         assert out["links_skipped_uncommitted"] == ["wiki/l.md"] and "links_not_updated" not in out
+
+
+def test_a_link_that_now_resolves_to_the_moved_note_instead_of_another_file_is_reported(tmp_path):
+    seed = {"note.md": "# Root note\n", "s.md": "# S\n", "x/l.md": "[a](note.md)\n"}
+    with moved(tmp_path, seed, "s.md", "x/note.md") as (_harness, _t, out):
+        assert out["links_not_updated"] == ["x/l.md"], "x/l.md meant the root note.md; from its own folder it now finds the moved one"
+        assert "by hand" in out["warning"]
+
+
+def test_a_link_that_was_already_broken_is_not_blamed_on_the_move(tmp_path):
+    seed = {"wiki/t.md": "# T\n", "wiki/l.md": "[ok](t.md) [dead](nowhere.md)\n"}
+    with moved(tmp_path, seed, "wiki/t.md", "wiki/u.md") as (_harness, _t, out):
+        assert out["links_updated"] == ["wiki/l.md"] and "links_not_updated" not in out
+
+
+def test_a_pdf_and_a_table_wikilink_follow_the_note(tmp_path):
+    seed = {"a/s.md": "[pdf](doc.pdf)\n", "a/doc.pdf": "pdf", "z/s.md": "# another s\n", "a/t.md": "| h |\n|---|\n| [[s\\|alias]] |\n"}
+    with moved(tmp_path, seed, "a/s.md", "b/c/s.md") as (harness, t, out):
+        assert out["links_updated"] == ["a/t.md"] and "links_not_updated" not in out
+        assert "[pdf](../../a/doc.pdf)" in harness.ok(t, "obsidian_read_note", path="b/c/s.md")["content"]
+        assert harness.ok(t, "obsidian_read_note", path="a/t.md")["content"].endswith("| [[b/c/s\\|alias]] |\n")

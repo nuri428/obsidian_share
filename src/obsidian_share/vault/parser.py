@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -36,6 +37,17 @@ _FENCE_LIKE = re.compile(r"-{3,}\s*\Z")  # any line of 3+ dashes: the old parser
 _SCALARS = (str, int, float, date, datetime)
 MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: unbounded length is quadratic
 MAX_TAG_DEPTH = 8
+
+
+_MD_LINK_TEXT = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^)\n]{0,1000}\)")
+_WIKI_LABEL = re.compile(r"!?\[\[([^\[\]|#\n]{1,300})(?:#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
+
+
+def _plain_heading(text: str) -> str:
+    """A raw heading line as the page shows it, for notes the Markdown parser did not read: link and wikilink
+    markup reduced to the visible label (a destination or wikilink target never becomes a title)."""
+    text = _MD_LINK_TEXT.sub(lambda m: m.group(1), text)
+    return _WIKI_LABEL.sub(lambda m: (m.group(2) if m.group(2) is not None else m.group(1)).strip(), text).strip()
 
 
 def heading_title(raw: str) -> str:
@@ -73,13 +85,18 @@ class ParsedNote:
     comment_tags: frozenset[str] = frozenset()
     # What the rendered page shows as text (see mdextract): the body of PUBLIC search and its snippets.
     public_text: str = ""
+    # Visible text of the first level-1 heading as the page renders it ("" when there is none); None when the
+    # note was too large for the Markdown parser (then the title is read from the raw heading line).
+    h1_text: str | None = None
 
     def title(self, fallback: str) -> str:
         fm_title = self.frontmatter.get("title")
         if isinstance(fm_title, str) and fm_title.strip():
             return fm_title.strip()
+        if self.h1_text is not None:
+            return self.h1_text or fallback
         match = _H1.search(_strip_code(self.body))
-        return (heading_title(match.group(1)) or fallback) if match else fallback
+        return (_plain_heading(heading_title(match.group(1))) or fallback) if match else fallback
 
 
 def _fenced_lines_removed(text: str) -> str:
@@ -125,6 +142,7 @@ def _as_list(value: Any) -> list[str]:
 
 
 def _expand_nested(tag: str) -> set[str]:
+    tag = unicodedata.normalize("NFC", tag)  # an NFD-typed #비공개 must equal the configured NFC tag
     parts = tag.split("/")
     if len(tag) > MAX_TAG_LENGTH or len(parts) > MAX_TAG_DEPTH:
         return set()  # not a real tag: ignoring it keeps expansion linear
@@ -265,26 +283,34 @@ MAX_TOKEN_PARSE_CHARS = 300_000
 MAX_TOKEN_PARSE_BRACKETS = 20_000
 
 
-def _read_markdown(body: str) -> tuple[list[RawLink], str]:
+def _read_markdown(body: str) -> tuple[list[RawLink], str, str | None]:
     """(standard links, text an anonymous reader sees). Past the size limits, or if the parser fails, the
     links come from the bounded regex and the visible text is EMPTY: public search then matches such a
     note by title, path and tags only. Failing closed beats guessing what the page renders away."""
     if len(body) <= MAX_TOKEN_PARSE_CHARS and body.count("[") <= MAX_TOKEN_PARSE_BRACKETS:
         try:
             read = read_markdown(body)
-            return read.links, read.text
+            return read.links, read.text, read.h1
         except Exception:  # noqa: BLE001 - a parser failure must never stop a note from being indexed
             _log.warning("markdown reading failed; using the regex fallback", exc_info=True)
     return [
         RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")
         for m in MD_LINK.finditer(_strip_code(body))
-    ], ""
+    ], "", None
+
+
+def _wikilink_target(raw: str, *, has_alias: bool) -> str:
+    """The target of a wikilink. In a table cell the pipe is written ``\\|``: ``[[t\\|alias]]`` means target ``t``."""
+    text = raw.strip()
+    if has_alias and text.endswith("\\"):
+        text = text[:-1].rstrip()
+    return text
 
 
 def _extract_links(scannable: str, raw_links: list[RawLink]) -> tuple[WikiLink, ...]:
     links = [
         WikiLink(
-            target=m.group(2).strip(),
+            target=_wikilink_target(m.group(2), has_alias=m.group(4) is not None),
             alias=(m.group(4) or "").strip() or None,
             heading=(m.group(3) or "").strip() or None,
             embed=m.group(1) == "!",
@@ -301,24 +327,64 @@ def _extract_links(scannable: str, raw_links: list[RawLink]) -> tuple[WikiLink, 
     return tuple(links)
 
 
-def _extract_tags(body: str, fm: dict[str, Any]) -> frozenset[str]:
+_HEADING_MARK = re.compile(r"^\s{0,3}#{1,6}\s")
+_HIDDEN_DEST = re.compile(r"\]\([^)\n]{0,1000}\)")  # ](dest "title"): never on the page
+_WIKI_SHOWN = re.compile(r"\[\[([^\[\]|\n]{0,300})(?:\|([^\[\]\n]{0,300}))?\]\]")  # [[target#heading|alias]]
+_LOOSE_SPLIT = re.compile(r"[,\s]+")
+_LOOSE_STRIP = "#[]()'\"` "
+
+
+def _frontmatter_values(fm: dict[Any, Any], *names: str) -> list[Any]:
+    """Values of the frontmatter keys ``names``, matched case-insensitively (``Tags:`` and ``TAGS:`` are tags)."""
+    return [value for key, value in fm.items() if isinstance(key, str) and key.lower() in names]
+
+
+def _visible_for_tags(text: str) -> str:
+    """``text`` as the page shows it for the purpose of finding tags: link destinations and the target and
+    heading part of a wikilink are not on the page, so a ``#word`` inside them is not a tag of the note."""
+    text = _HIDDEN_DEST.sub("]", text)
+    return _WIKI_SHOWN.sub(lambda m: m.group(2) if m.group(2) is not None else m.group(1).split("#", 1)[0], text)
+
+
+def _extract_tags(body: str, fm: dict[Any, Any]) -> frozenset[str]:
     tags: set[str] = set()
     for line in body.splitlines():
-        if re.match(r"^\s{0,3}#{1,6}\s", line):
-            continue
-        for match in _TAG.finditer(_URL.sub("", line)):
+        for match in _TAG.finditer(_URL.sub("", _HEADING_MARK.sub("", line, count=1))):
             tags |= _expand_nested(match.group(1))
-    for raw in _as_list(fm.get("tags")) + _as_list(fm.get("tag")):
-        tags |= _expand_nested(raw.lstrip("#"))
+    for value in _frontmatter_values(fm, "tags", "tag"):
+        for raw in _as_list(value):
+            tags |= _expand_nested(raw.lstrip("#"))
     return frozenset(tags)
+
+
+def _loose_tags(fm: dict[Any, Any]) -> frozenset[str]:
+    """Every word a ``tags:`` value could be read as (``private internal``, ``'#private #x'``,
+    ``[[private]]``, ``'a, private'``). Counts for PRIVATE signals only, like tags found in comments: an
+    unrecognised shape must never publish a note, but must still be able to hide one."""
+    found: set[str] = set()
+
+    def walk(value: Any, depth: int) -> None:
+        if depth > 4:
+            return
+        if isinstance(value, str):
+            for token in _LOOSE_SPLIT.split(value[:2000]):
+                if token := token.strip(_LOOSE_STRIP):
+                    found.update(_expand_nested(token))
+        elif isinstance(value, (list, tuple)):
+            for item in value[:200]:
+                walk(item, depth + 1)
+
+    for value in _frontmatter_values(fm, "tags", "tag"):
+        walk(value, 0)
+    return frozenset(found)
 
 
 def parse_note(text: str) -> ParsedNote:
     fm, raw_body, ok = _load_frontmatter(text)
     body, removed_a = _strip_comments(raw_body)
     scannable = _strip_code(body)
-    raw_links, visible_text = _read_markdown(body)
-    tags = _extract_tags(scannable, fm)
+    raw_links, visible_text, h1_text = _read_markdown(body)
+    tags = _extract_tags(_visible_for_tags(scannable), fm)
     comment_only: frozenset[str] = frozenset()
     if "%%" in raw_body or "<!--" in raw_body:
         # Comments and code fences interleave ambiguously (an unclosed fence, a stray backtick). Read the
@@ -331,6 +397,9 @@ def parse_note(text: str) -> ParsedNote:
         )
         tags = tags & other
         comment_only = frozenset(everything - tags)
+    # tags only in parts of the text the page does not show (link titles, wikilink targets), and every
+    # looser reading of the frontmatter tags: private-only signals
+    comment_only = frozenset((comment_only | _extract_tags(scannable, {}) | _loose_tags(fm)) - tags)
     return ParsedNote(
         frontmatter=fm,
         body=body,
@@ -338,6 +407,7 @@ def parse_note(text: str) -> ParsedNote:
         comment_tags=frozenset(comment_only),
         links=_extract_links(scannable, raw_links),
         public_text=visible_text,
+        h1_text=h1_text,
         tags=tags,
         aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),
     )

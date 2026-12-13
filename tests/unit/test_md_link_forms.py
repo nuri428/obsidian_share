@@ -166,3 +166,54 @@ def test_destinations_that_would_read_as_a_scheme_an_entity_or_control_text_surv
     (raw,) = extract_markdown_links(out)  # the Markdown parser, not a slice of the text
     target = parse_target(raw.href)
     assert target is not None and candidates("wiki/l.md", target)[0] == dst, (dst, out)
+
+
+# --- code and non-links the renderer shows as such are never edited (final review) -----------------------------------------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1. ```md\n   [x](../t/target.md)\n   ```\n",                    # fence on a list marker line
+        "- ```md\n  [x](../t/target.md)\n  ```\n",
+        "> - ```\n>   [x](../t/target.md)\n>   ```\n",
+        "# H\n    [x](../t/target.md)\n",                                   # indented code right after a heading
+        "```\ncode\n```\n    [x](../t/target.md)\n",                        # ... after a closed fence
+        "---\n    [x](../t/target.md)\n",                                   # ... after a rule
+        ">     [x](../t/target.md)\n",                                       # indented code inside a blockquote
+        "> p\n>\n>     [x](../t/target.md)\n",
+        "-     [x](../t/target.md)\n",                                       # ... on a list marker
+        "```\n    ```\n[x](../t/target.md)\n```\n",                         # a 4-space-indented line is not a closer
+        "- a ` b\n- c ` [x](../t/target.md) ` e\n",                         # code spans do not pair across list items
+        "$[x](../t/target.md)$\n",
+        "$$\n[x](../t/target.md)\n$$\n",
+        "\\[x](../t/target.md)\n",                                           # escaped: text
+        "[[w]](../t/target.md)\n",                                          # a wikilink followed by text
+        "para\n[l]: ../t/target.md\n",                                      # a definition cannot interrupt a paragraph
+    ],
+)
+def test_nothing_the_renderer_shows_as_code_or_text_is_rewritten(text):
+    assert rewrite(text) == text, text
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("1. ```sh\n   ls\n   ```\n\nreal [t](../t/target.md)\n", "1. ```sh\n   ls\n   ```\n\nreal [t](../moved/target2.md)\n"),
+        ("text\n    [x](../t/target.md)\n", "text\n    [x](../moved/target2.md)\n"),          # a lazy continuation line is not code
+        ("- a\n    - [x](../t/target.md)\n", "- a\n    - [x](../moved/target2.md)\n"),        # a nested list item is not code
+        ("# H\n\n[l]: ../t/target.md\n", "# H\n\n[l]: ../moved/target2.md\n"),
+        ("[see [[W]] here](../t/target.md)\n", "[see [[W]] here](../moved/target2.md)\n"),
+        ("$5 and $6 [x](../t/target.md)\n", "$5 and $6 [x](../moved/target2.md)\n"),
+    ],
+)
+def test_real_links_beside_code_like_text_are_still_rewritten(text, expected):
+    assert rewrite(text) == expected
+
+
+def test_a_pdf_the_moved_note_links_to_follows_the_note():
+    out = rewrite_markdown_links(
+        "[pdf](doc.pdf) and [n](other.md)", old_path="a/s.md", new_path="b/c/s.md", moved={},
+        exists=lambda p: p if p in {"a/doc.pdf", "a/other.md"} else None,
+    )
+    assert out == "[pdf](../../a/doc.pdf) and [n](../../a/other.md)"
+    same_place = rewrite_markdown_links("[pdf](doc.pdf)", old_path="a/l.md", new_path="a/l.md", moved={"a/s.md": "a/t.md"}, exists=lambda p: p if p == "a/doc.pdf" else None)
+    assert same_place == "[pdf](doc.pdf)", "a linking note that does not move leaves non-note links alone"

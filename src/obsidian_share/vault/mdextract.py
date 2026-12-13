@@ -23,6 +23,13 @@ from mdit_py_plugins.footnote import footnote_plugin
 _WIKILINK = re.compile(r"(!?)\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|([^\[\]]*))?\]\]")
 
 
+# The renderer's block-level note embed (`![[note]]` alone on a line): same grammar, same image exception.
+# It must exist here too: it ends the paragraph before it, which decides what follows is a reference
+# definition (hidden) or plain paragraph text (visible). Kept in step with render.markdown by a test.
+_BLOCK_EMBED = re.compile(r"^!\[\[([^\[\]|#]+)(?:#([^\[\]|]*))?(?:\|[^\[\]]*)?\]\]\s*$")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
+
+
 @dataclass(frozen=True)
 class RawLink:
     href: str
@@ -36,6 +43,26 @@ class MarkdownRead:
     # The text an anonymous reader can read: link destinations, reference definitions and the targets of
     # wikilinks are not in it (a page renders them away), so public search must not match or quote them.
     text: str
+    h1: str  # visible text of the first level-1 heading ("" when there is none)
+
+
+def plain_text(children: Any) -> str:
+    """The text of inline tokens as a reader sees it: no link destinations, no wikilink targets (only the
+    label), no markup. Used for image alt text, heading ids and the table of contents."""
+    out: list[str] = []
+    for child in children or []:
+        kind = child.type
+        if kind in ("text", "code_inline", "math_inline", "wikilink"):
+            out.append(child.content)
+        elif kind == "html_inline":
+            label = (child.meta or {}).get("label")
+            if isinstance(label, str):
+                out.append(label)
+        elif kind in ("softbreak", "hardbreak"):
+            out.append(" ")
+        elif kind == "image":
+            out.append(plain_text(child.children))
+    return "".join(out)
 
 
 def _wikilink_rule(state: Any, silent: bool) -> bool:
@@ -51,12 +78,27 @@ def _wikilink_rule(state: Any, silent: bool) -> bool:
     return True
 
 
+def _note_embed_rule(state: Any, start: int, end: int, silent: bool) -> bool:
+    if state.sCount[start] - state.blkIndent >= 4:
+        return False
+    line = state.getLines(start, start + 1, state.blkIndent, False).strip()
+    match = _BLOCK_EMBED.match(line)
+    if match is None or match.group(1).strip().lower().endswith(IMAGE_EXTENSIONS):
+        return False
+    if not silent:
+        token = state.push("note_embed", "", 0)
+        token.map = [start, start + 1]
+    state.line = start + 1
+    return True
+
+
 @lru_cache(maxsize=1)
 def _parser() -> MarkdownIt:
     md = MarkdownIt("commonmark", {"html": False})
     md.enable(["table", "strikethrough"])
     md.use(footnote_plugin).use(dollarmath_plugin)
     md.inline.ruler.before("link", "wikilink", _wikilink_rule)
+    md.block.ruler.before("paragraph", "note_embed", _note_embed_rule, {"alt": ["paragraph"]})
     return md
 
 
@@ -70,11 +112,17 @@ def read_markdown(body: str) -> MarkdownRead:
     decides how to degrade."""
     found: list[RawLink] = []
     visible: list[str] = []
+    h1: str | None = None
+    in_h1 = False
     for block in _parser().parse(body):
+        if block.type == "heading_open":
+            in_h1 = h1 is None and block.tag == "h1"
+            continue
         if block.type in ("fence", "code_block", "math_block"):
             visible.append(block.content)
             continue
         if block.type != "inline" or not block.children:
+            in_h1 = False
             continue
         open_links: list[tuple[str, list[str]]] = []  # (href, text pieces) of the links being read
         line: list[str] = []
@@ -94,16 +142,20 @@ def read_markdown(body: str) -> MarkdownRead:
                     if href:
                         found.append(RawLink(href, "".join(pieces).strip(), image=False))
             elif kind == "image":
+                alt = plain_text(child.children)  # what the page shows, never the markup of the alt
                 src = _attr(child, "src")
                 if src:
-                    found.append(RawLink(src, child.content.strip(), image=True))
-                add(child.content)
+                    found.append(RawLink(src, alt.strip(), image=True))
+                add(alt)
             elif kind in ("text", "code_inline", "wikilink", "math_inline"):
                 add(child.content)
             elif kind in ("softbreak", "hardbreak"):
                 add(" ")
-        visible.append("".join(line))
-    return MarkdownRead(found, "\n".join(visible))
+        text = "".join(line)
+        visible.append(text)
+        if in_h1:
+            h1, in_h1 = text.strip(), False
+    return MarkdownRead(found, "\n".join(visible), h1 or "")
 
 
 def extract_markdown_links(body: str) -> list[RawLink]:

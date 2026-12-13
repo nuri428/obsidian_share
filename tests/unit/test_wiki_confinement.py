@@ -127,7 +127,9 @@ def test_public_search_cannot_find_or_quote_what_a_page_renders_away(tmp_path, b
     snap = _wiki(tmp_path, f"# Page\nintro words\n\n{body}\n")
     for needle in ("quokka", "salary", "raw/", "zebra", "merger"):
         assert snap.search(needle, public_only=True) == [], (needle, body)
-    snippets = " ".join(hit["snippet"] for hit in snap.search("intro", public_only=True))
+    hits = snap.search("intro", public_only=True)
+    assert [h["path"] for h in hits] == ["wiki/page.md"], "the visible text is still searchable (an empty public_text would pass the checks below)"
+    snippets = " ".join(hit["snippet"] for hit in hits)
     assert "quokka" not in snippets and "../raw" not in snippets
     owner = {h["path"] for h in snap.search("quokka", public_only=False)}
     assert "raw/quokka-salary.md" in owner, "the owner (MCP) sees the whole vault"
@@ -168,3 +170,184 @@ def test_a_link_inside_an_inline_footnote_does_not_leak_its_destination_into_the
     snap = _wiki(tmp_path, "# Page\ntext^[see [details](../raw/quokka-salary.md) ![scan](../raw/secret.png)] more\n")
     html = render_markdown("text^[see [details](../raw/quokka-salary.md) ![scan](../raw/secret.png)] more", context_for(snap, public_only=True), current_path="wiki/page.md").html
     assert "quokka" not in html and "secret.png" not in html and "<img" not in html and "href=" not in html.replace('href="#', "")
+
+
+# --- what the page shows, in every place it is shown (final review) ------------------------------------------------------------------
+def _toc(snap, body: str):
+    ctx = context_for(snap, public_only=True)
+    return render_markdown(body, ctx, current_path="wiki/page.md")
+
+
+def test_a_block_embed_ends_the_paragraph_so_the_definition_after_it_is_hidden_and_the_link_is_indexed(tmp_path):
+    snap = _wiki(tmp_path, "# Page\nSee [the memo][r].\n\n![[other]]\n[r]: ../raw/quokka-salary.md\n")
+    assert snap.search("quokka", public_only=True) == [], "the page does not show the destination, so neither does its search text"
+    assert snap.backlinks("raw/quokka-salary.md") == ["wiki/page.md"], "the link behind the definition is indexed"
+
+
+def test_the_extractor_and_the_renderer_agree_on_the_block_embed_grammar():
+    from obsidian_share.render import markdown as renderer
+    from obsidian_share.vault import mdextract
+
+    assert mdextract._BLOCK_EMBED.pattern == renderer._BLOCK_EMBED.pattern
+    assert mdextract.IMAGE_EXTENSIONS == renderer.IMAGE_EXTENSIONS
+    assert mdextract._WIKILINK.pattern == renderer._INLINE_LINK.pattern
+
+
+@pytest.mark.parametrize(
+    "alt_source",
+    [
+        "see [the memo](../raw/quokka-salary.md)",
+        "see [[quokka-salary|the plan]]",
+        "see [x][r] and *emph* and `code`\n\n[r]: ../raw/quokka-salary.md",
+    ],
+)
+@pytest.mark.parametrize("image", ["../raw/secret.png", "../raw/nothing.png"])
+def test_image_alt_text_shows_only_its_visible_words_everywhere(tmp_path, alt_source, image):
+    body = f"# Page\n![{alt_source.splitlines()[0]}]({image})\n" + ("\n" + alt_source.split("\n\n", 1)[1] if "\n\n" in alt_source else "")
+    snap = _wiki(tmp_path, body)
+    html = _toc(snap, body).html
+    assert "quokka" not in html and "../raw" not in html, html
+    assert snap.search("quokka", public_only=True) == []
+    assert snap.search("see", public_only=True), "the visible alt words are searchable"
+
+
+def test_headings_that_are_only_links_never_expose_their_source_in_the_toc_or_ids(tmp_path):
+    snap = _wiki(tmp_path, "# Page\n")
+    result = _toc(snap, "## [[quokka-salary|Next steps]]\n\n## [](../raw/quokka-salary.md)\n\n## [shown](../raw/quokka-salary.md) and more\n")
+    texts = [item.text for item in result.toc]
+    assert texts == ["Next steps", "", "shown and more"], texts
+    assert all("quokka" not in item.id and "raw" not in item.id for item in result.toc) and "quokka" not in result.html
+
+
+def test_a_title_that_is_a_link_is_its_visible_text_everywhere_a_title_is_shown(tmp_path):
+    snap = _wiki(tmp_path, "# [Overview](../raw/quokka-salary.md) and [[zebra|more]]\ntext\n")
+    record = snap.get("wiki/page.md")
+    assert record is not None and record.title == "Overview and more"
+    assert snap.search("quokka", public_only=True) == [] and snap.search("raw/", public_only=True) == []
+    assert all("quokka" not in str(node) for node in snap.graph(public_only=True)["nodes"])
+
+
+def test_the_raw_title_fallback_of_a_huge_note_also_hides_destinations():
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS, parse_note
+
+    note = parse_note("# [Overview](../raw/quokka-salary.md) and [[zebra|more]]\n" + "x " * (MAX_TOKEN_PARSE_CHARS // 2))
+    assert note.h1_text is None and note.title("fallback") == "Overview and more"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# P\n## notes #private\n",
+        "---\nTags: [private]\n---\n# P\n",
+        "---\nTAGS: private\n---\n# P\n",
+        "---\ntags: private internal\n---\n# P\n",
+        "---\ntags: '#private #x'\n---\n# P\n",
+        "---\ntags: [[private]]\n---\n# P\n",
+        "---\ntags: ['a, private']\n---\n# P\n",
+        "---\nTag: private\n---\n# P\n",
+        "# P\nsee [x](p.md \"#private\") here\n",
+        "# P\nsee [[Other #private|x]] here\n",
+    ],
+)
+def test_every_shape_a_private_tag_can_take_hides_the_page(text):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import evaluate
+
+    rules = LLM_WIKI.default_rules()
+    assert not evaluate("wiki/p.md", parse_note(text), rules).public, text
+    assert evaluate("wiki/p.md", parse_note("# P\nplain\n"), rules).public
+
+
+def test_nfd_and_nfc_spellings_of_a_tag_are_the_same_tag():
+    import unicodedata
+
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import evaluate
+
+    nfc, nfd = "비공개", unicodedata.normalize("NFD", "비공개")
+    assert nfc != nfd
+    for configured, written in ((nfc, nfd), (nfd, nfc)):
+        rules = LLM_WIKI.default_rules(private_tags=(configured,))
+        for text in (f"# P\n#{written}\n", f"---\ntags: [{written}]\n---\n# P\n"):
+            assert not evaluate("wiki/p.md", parse_note(text), rules).public, (configured, text)
+
+
+def test_a_hashtag_inside_a_link_title_or_wikilink_target_is_not_shown_as_a_tag_of_the_page():
+    from obsidian_share.vault.parser import parse_note
+
+    note = parse_note("# P\n[x](p.md \"#Layoffs\") and [[Other #Ocelot|y]] and #real\n")
+    assert note.tags == frozenset({"real"}), "the page shows neither; only #real is a tag"
+    assert {"Layoffs", "Ocelot"} <= note.comment_tags, "but they still count as private signals"
+
+
+def test_a_public_tag_written_in_a_loose_shape_never_publishes():
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    rules = PublishRules(default_policy="opt_in", public_tags=("public",), private_tags=("private",))
+    for text in ("---\ntags: my public notes\n---\n# P\n", "---\ntags: ['a, public']\n---\n# P\n", "# P\n[x](p.md \"#public\")\n"):
+        assert not evaluate("a.md", parse_note(text), rules).public, text
+    assert evaluate("a.md", parse_note("---\ntags: [public]\n---\n# P\n"), rules).public
+
+
+def test_a_wikilink_in_a_table_cell_with_an_escaped_pipe_points_at_its_target():
+    from obsidian_share.mcp.notes import rewrite_wikilinks
+    from obsidian_share.vault.parser import parse_note
+
+    (link,) = parse_note("| a |\n|---|\n| [[t\\|alias]] |\n").links
+    assert (link.target, link.alias) == ("t", "alias")
+    out = rewrite_wikilinks("| [[t\\|alias]] |", source="t.md", resolves=lambda raw: "t.md" if raw == "t" else None, new_target=lambda raw: "new")
+    assert out == "| [[new\\|alias]] |"
+
+
+def test_a_bare_embed_that_matches_nothing_does_not_scan_every_attachment(tmp_path, monkeypatch):
+    from obsidian_share.vault.index import IndexSnapshot
+
+    files = {f"wiki/n{i}.md": "# N\n![[Some Note]] ![[missing.png]]\n" for i in range(300)}
+    files.update({f"wiki/img/p{i}.png": "x" for i in range(100)})
+    for rel, text in {"wiki/index.md": "# I\n", **files}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    snap = VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+    calls = 0
+    real = IndexSnapshot._servable
+
+    def counting(self, asset):
+        nonlocal calls
+        calls += 1
+        return real(self, asset)
+
+    monkeypatch.setattr(IndexSnapshot, "_servable", counting)
+    snap.public_assets()
+    assert calls < 2000, f"{calls} checks: the table of servable names is built once per snapshot"
+
+
+def test_with_two_servable_copies_the_shallowest_wins_and_visible_words_in_code_are_searchable(tmp_path):
+    for rel, text in {
+        "wiki/page.md": "# P\n![[pic.png]]\n\n    indentedcodeword\n\ntext `inlinecodeword` end\n",
+        "wiki/pic.png": "x", "wiki/a/b/pic.png": "y", "raw/pic.png": "z",
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    snap = VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+    assert snap.public_assets() == frozenset({"wiki/pic.png"})
+    for word in ("indentedcodeword", "inlinecodeword"):
+        assert [h["path"] for h in snap.search(word, public_only=True)] == ["wiki/page.md"], word
+
+
+def test_the_title_is_read_from_the_rendered_heading_not_from_its_source_line():
+    from obsidian_share.vault.parser import parse_note
+
+    assert parse_note("# *Emphasised* `code` title\n").title("x") == "Emphasised code title"
+    assert parse_note("Setext title\n============\n").title("x") == "Setext title", "a setext heading is a level-1 heading too"
+    assert parse_note("```\n# not a heading\n```\n").title("fallback") == "fallback"
+
+
+def test_tags_are_stored_in_one_unicode_form():
+    import unicodedata
+
+    from obsidian_share.vault.parser import parse_note
+
+    nfd = unicodedata.normalize("NFD", "비공개")
+    assert parse_note(f"# P\n#{nfd}\n").tags == frozenset({"비공개"})
+    assert parse_note(f"---\ntags: [{nfd}]\n---\n# P\n").tags == frozenset({"비공개"})

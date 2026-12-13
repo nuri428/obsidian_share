@@ -28,6 +28,7 @@ from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
 from obsidian_share.vault.links import parse_target
+from obsidian_share.vault.mdextract import plain_text
 
 # ---- resource limits: notes come from any git collaborator and pages are rendered for anonymous visitors
 MAX_RENDER_CHARS = 100_000         # a longer note is not rendered on the web (markdown-it/nh3 turn superlinear)
@@ -141,6 +142,7 @@ def _wikilink_rule(state: Any, silent: bool) -> bool:
     if not silent:
         token = state.push("html_inline", "", 0)
         token.content = _inline_html(match, state.env)
+        token.meta = {"label": (match.group(4) or "").strip() or match.group(2).strip()}  # for plain_text()
     state.pos = match.end()
     return True
 
@@ -257,11 +259,12 @@ def _retarget_image(ctx: RenderContext, current: str, token: Token) -> None:
     if target is None:
         return  # an external image: allowed by the page's content security policy, not ours to rewrite
     asset = ctx.resolve_relative_asset(current, target.path)
+    alt = plain_text(token.children)  # what a reader sees: never the markup of the alt (it may hold a link)
     if asset is None:
-        token.type, token.tag, token.attrs, token.children = "text", "", {}, None  # keep only the alt text
+        token.type, token.tag, token.attrs, token.children, token.content = "text", "", {}, None, alt  # only the alt text
         return
     token.attrs = {
-        "src": ctx.asset_url(asset), "alt": token.content, "class": "embed-img", "loading": "lazy",
+        "src": ctx.asset_url(asset), "alt": alt, "class": "embed-img", "loading": "lazy",
     }
 
 
@@ -302,8 +305,7 @@ def _tasklist_rule(state: StateCore) -> None:
 
 
 def _inline_text(token: Token) -> str:
-    parts = [c.content for c in token.children or [] if c.type in {"text", "code_inline"}]
-    return "".join(parts) or token.content
+    return plain_text(token.children)  # never the raw source: a heading may be only a link or a wikilink
 
 
 def _assign_heading_ids(tokens: list[Token], *, enabled: bool) -> tuple[TocItem, ...]:

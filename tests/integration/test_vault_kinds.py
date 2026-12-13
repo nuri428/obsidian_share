@@ -251,3 +251,24 @@ def test_a_file_that_appears_while_the_scaffold_is_being_written_is_not_overwrit
     assert res.status_code == 303 and "notice=created_scaffold_skipped_not_empty" in res.headers["location"]
     assert (path / "SCHEMA.md").read_text(encoding="utf-8") == "USER DATA", "never overwritten, never deleted by a rollback"
     assert not (path / "wiki").exists() and not (path / "raw").exists()
+
+
+def test_a_scaffold_write_that_fails_halfway_leaves_no_files_and_no_folders(tmp_path, monkeypatch):
+    from obsidian_share.admin import vault_admin
+
+    real = vault_admin.atomic_write
+    calls = {"n": 0}
+
+    def fail_on_the_second(root, rel, data):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full (simulated)")
+        return real(root, rel, data)
+
+    monkeypatch.setattr(vault_admin, "atomic_write", fail_on_the_second)
+    con = Console(tmp_path)
+    path = empty_git_vault(tmp_path)
+    res = con.create("kb", path=path, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_failed" in res.headers["location"]
+    assert make_runner(tmp_path).run(path, "status", "--porcelain").stdout.strip() == ""
+    assert not any((path / d).exists() for d in ("wiki", "raw", "SCHEMA.md")), "the first file and its folder are gone too"

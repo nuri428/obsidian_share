@@ -319,8 +319,19 @@ class IndexSnapshot:
         wanted = unicodedata.normalize("NFC", name.strip()).lstrip("/")
         if "/" in wanted:
             return None
-        matches = [a for a in self.assets if self._servable(a) and a.rsplit("/", 1)[-1].lower() == wanted.lower()]
-        return min(matches, key=_depth_key) if matches else None
+        return self._servable_by_name().get(wanted.lower())
+
+    def _servable_by_name(self) -> dict[str, str]:
+        """file name (lower case) -> the shallowest attachment the site may serve; built once per snapshot, so a
+        bare embed that matches nothing (every ``![[Some Note]]``) costs a dictionary lookup, not a scan."""
+
+        def build() -> dict[str, str]:
+            table: dict[str, str] = {}
+            for asset in sorted((a for a in self.assets if self._servable(a)), key=_depth_key, reverse=True):
+                table[asset.rsplit("/", 1)[-1].lower()] = asset  # shallower paths overwrite deeper ones
+            return table
+
+        return self._cached("servable-asset-names", build)
 
     def resolve_public_asset(self, name: str) -> str | None:
         """The attachment a public page showing ``name`` really serves, or None (looks like a missing file)."""

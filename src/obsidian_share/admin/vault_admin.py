@@ -116,8 +116,8 @@ class VaultAdmin:
             for rel in files:
                 parent = (runtime.root / rel).parent
                 missing = [d for d in (parent, *parent.parents) if d != runtime.root and not d.exists() and runtime.root in d.parents]
+                made_dirs.extend(missing)  # before the write: a write that fails halfway must not leave the folder
                 atomic_write(runtime.root, rel, files[rel].encode("utf-8"))
-                made_dirs.extend(missing)
                 written.append(rel)
 
         def rollback() -> None:

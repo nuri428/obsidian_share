@@ -520,10 +520,6 @@ class NoteService:
             by_name = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
             return rewrite_markdown_links(by_name, old_path=old, new_path=new, moved={src_rel: dst_rel}, exists=exists)
 
-        def would_change(linker: str) -> bool:
-            rec = snap.get(linker)
-            return rec is not None and fix_links(rec.text, old=linker, new=linker) != rec.text
-
         def exists_after(path: str) -> str | None:
             """``exists`` as it will be once the move is done."""
             if unicodedata.normalize("NFC", path).casefold() == dst_rel.casefold():
@@ -534,12 +530,13 @@ class NoteService:
         def first(paths_: list[str], present: Callable[[str], str | None]) -> str | None:
             return next((found for p in paths_ if (found := present(p))), None)
 
-        def links_changed_meaning(before: str, after: str, *, old: str, new: str) -> bool:
-            """Does any standard link in a note that lived at ``old`` and now (with text ``after``) lives at
-            ``new`` mean something different from before the move? That is a link form the rewriter could not
-            edit (the index knows it, the rewrite does not): report it, never leave it silently broken."""
-            was = [link for link in parse_note(before).links if link.relative]
-            now = [link for link in parse_note(after).links if link.relative]
+        def relative_links(parsed: Any) -> list[Any]:
+            return [link for link in parsed.links if link.relative]
+
+        def links_changed_meaning(was: list[Any], now: list[Any], *, old: str, new: str) -> bool:
+            """Does any standard link of a note that lived at ``old`` (links ``was``) and will live at ``new``
+            (links ``now``) mean something different after the move? That is a link form the rewriter could
+            not edit (the index knows it, the rewrite does not): report it, never leave it silently broken."""
             if len(was) != len(now):
                 return True
             for b, a in zip(was, now, strict=True):
@@ -550,23 +547,45 @@ class NoteService:
                     return True
             return False
 
-        def not_updated(linker: str) -> bool:
+        def analyse(linker: str) -> tuple[bool, bool]:
+            """(would the rewrite change this note, does a link in it mean something else after the move)."""
             rec = snap.get(linker)
-            return rec is not None and links_changed_meaning(rec.text, fix_links(rec.text, old=linker, new=linker), old=linker, new=linker)
+            if rec is None:
+                return False, False
+            fixed = fix_links(rec.text, old=linker, new=linker)
+            after = relative_links(parse_note(fixed)) if fixed != rec.text else relative_links(rec.parsed)
+            return fixed != rec.text, links_changed_meaning(relative_links(rec.parsed), after, old=linker, new=linker)
+
+        def shadowed() -> list[str]:
+            """Notes that do not link to the moved note but have a link which, from their own folder, will now
+            find it instead of the file it meant (``note.md`` at the root, the moved note lands next to its linker)."""
+            wanted = PurePosixPath(dst_rel).name.casefold()
+            found: list[str] = []
+            for path in snap.paths():
+                if path == src_rel or path in linked_here:
+                    continue
+                rec = snap.get(path)
+                links = relative_links(rec.parsed) if rec is not None else []
+                if any(PurePosixPath(link.target).name.casefold() == wanted for link in links) and links_changed_meaning(links, links, old=path, new=path):
+                    found.append(path)
+            return found
 
         def own_links_broken() -> bool:
             rec = snap.get(src_rel)
             if rec is None:
                 return False
             moved_text = rewrite_markdown_links(rec.text, old_path=src_rel, new_path=dst_rel, moved={src_rel: dst_rel}, exists=exists)
-            return links_changed_meaning(rec.text, moved_text, old=src_rel, new=dst_rel)
+            return links_changed_meaning(relative_links(rec.parsed), relative_links(parse_note(moved_text)), old=src_rel, new=dst_rel)
+
+        linked_here = set(candidates)
 
         def plan() -> tuple[list[str], set[str], list[str]]:
-            edits = [p for p in candidates if would_change(p)]
+            results = {p: analyse(p) for p in candidates}
+            edits = [p for p, (changed, _) in results.items() if changed]
             # a note with uncommitted work is never rewritten (and never committed) by an agent
             dirty_now = runtime.repo.changed_among(edits) if runtime.repo is not None and edits else set()
-            unfixed = [p for p in candidates if p not in dirty_now and not_updated(p)]
-            return edits, dirty_now, unfixed + ([dst_rel] if own_links_broken() else [])
+            unfixed = [p for p, (_, broken) in results.items() if broken and p not in dirty_now]
+            return edits, dirty_now, unfixed + shadowed() + ([dst_rel] if own_links_broken() else [])
 
         edits, dirty, unfixed = await asyncio.to_thread(plan)  # regex work and a git subprocess: not on the event loop
         linkers = [p for p in edits if p not in dirty]
