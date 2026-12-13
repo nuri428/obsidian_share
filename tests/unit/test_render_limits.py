@@ -148,3 +148,31 @@ def test_a_failing_factory_does_not_wedge_the_key():
     with pytest.raises(RuntimeError):
         cache.get_or_create(("k",), lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert cache.get_or_create(("k",), lambda: "fine") == "fine"
+
+
+# --- the sanitizer is a second line of defence: test it directly, not only through markdown-it ---------------------
+@pytest.mark.parametrize(
+    "dirty,forbidden",
+    [
+        ('<a href="javascript:alert(1)">x</a>', "javascript:"),
+        ('<a href="JaVaScRiPt:alert(1)">x</a>', "alert"),
+        ('<a href="data:text/html,<script>alert(1)</script>">x</a>', "data:"),
+        ('<a href="vbscript:msgbox(1)">x</a>', "vbscript"),
+        ('<img src="javascript:alert(1)">', "javascript"),
+        ('<p onclick="alert(1)">x</p>', "onclick"),
+        ('<script>alert(1)</script>', "<script"),
+        ('<svg onload="alert(1)"></svg>', "<svg"),
+        ('<iframe src="https://evil.example"></iframe>', "<iframe"),
+    ],
+)
+def test_the_sanitizer_alone_strips_active_content(dirty, forbidden):
+    from obsidian_share.render.markdown import sanitize
+
+    assert forbidden.lower() not in sanitize(dirty).lower()
+
+
+def test_the_sanitizer_keeps_ordinary_markup_and_forces_a_safe_rel():
+    from obsidian_share.render.markdown import sanitize
+
+    out = sanitize('<p><a href="https://example.com/a?b=1">link</a> <strong>bold</strong></p>')
+    assert 'href="https://example.com/a?b=1"' in out and "<strong>bold</strong>" in out and 'rel="noopener noreferrer"' in out

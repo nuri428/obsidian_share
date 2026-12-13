@@ -240,3 +240,13 @@ def test_only_administrators_can_issue_write_tokens(tokens, world):
         create(tokens, ops, scopes=["write"])
     create(tokens, ops, scopes=["read"])
     create(tokens, admin, name="admin write", scopes=["read", "write"])
+
+
+def test_a_token_expires_exactly_at_its_expiry_instant(tokens, world, clock):
+    _, admin, _ = world
+    plain, _ = create(tokens, admin, expires_in_days=1)
+    clock.now += timedelta(days=1) - timedelta(microseconds=1)
+    assert tokens.verify(plain) is not None, "one microsecond before expiry it still works"
+    clock.now += timedelta(microseconds=1)
+    assert tokens.verify(plain) is None, "AT the expiry instant it is already expired"
+    assert [v.status for v in tokens.list_tokens(None)] == ["expired"]

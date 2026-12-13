@@ -6,6 +6,14 @@ set -eu
 if [ "$(id -u)" = "0" ]; then
   PUID="${PUID:-1000}"
   PGID="${PGID:-1000}"
+  # numbers only, and never root: PUID=0 would run the whole app (and every git command) as root
+  case "$PUID$PGID" in
+    ""|*[!0-9]*) echo "refusing to start: PUID and PGID must be plain numbers" >&2; exit 64 ;;
+  esac
+  if [ "$PUID" -eq 0 ] || [ "$PGID" -eq 0 ]; then
+    echo "refusing to start: PUID/PGID 0 would run the app as root; use the id of the user that owns the vault" >&2
+    exit 64
+  fi
   groupmod --non-unique --gid "$PGID" app
   usermod --non-unique --uid "$PUID" --gid "$PGID" app
   # /data belongs to the app; the vault mounts belong to the host user and are never chowned

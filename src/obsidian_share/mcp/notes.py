@@ -73,7 +73,12 @@ def atomic_write(root: Path, rel: str, data: bytes) -> None:
         target = resolve_in_vault(root, rel)
     except PathError as exc:
         raise NoteWriteError(f"Path not allowed: {exc}") from None
-    if (root / rel).is_symlink() or target.is_symlink():
+    walked = root
+    for part in rel.split("/"):  # any symlink below the vault root: the note, or a folder on its way
+        walked = walked / part
+        if walked.is_symlink():
+            raise NoteWriteError("Refusing to write through a symbolic link.")
+    if target.is_symlink():
         raise NoteWriteError("Refusing to write through a symbolic link.")
     mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
     target.parent.mkdir(parents=True, exist_ok=True)

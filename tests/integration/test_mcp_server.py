@@ -124,9 +124,17 @@ def test_no_cors_headers_are_sent(h):
     assert not any(k.lower().startswith("access-control-") for k in res.headers)
 
 
-def test_oversized_bodies_are_refused(h):
-    res = h.client.post("/mcp", content=b"x" * (5 * 1024 * 1024), headers={"Authorization": f"Bearer {h.token()}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
-    assert res.status_code in (413, 400)
+def test_oversized_bodies_are_refused_with_413_and_the_cap_is_what_decides(h):
+    from obsidian_share.mcp.server import MAX_MCP_BODY
+
+    headers = {"Authorization": f"Bearer {h.token()}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+    def padded(size: int) -> bytes:  # VALID JSON-RPC: only its size can make it fail
+        envelope = b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"'
+        return envelope + b"x" * size + b'"}}'
+
+    assert h.client.post("/mcp", content=padded(10_000), headers=headers).status_code == 200
+    assert h.client.post("/mcp", content=padded(MAX_MCP_BODY + 10), headers=headers).status_code == 413
 
 
 def test_tools_are_discoverable_and_annotated(h):
@@ -176,8 +184,10 @@ def test_a_read_token_cannot_write_and_nothing_changes(h):
     t = h.token(scopes=("read",))
     before = h.git("rev-parse", "HEAD")
     for tool, args in [("obsidian_create_note", {"path": "x.md", "content": "x"}), ("obsidian_delete_note", {"path": "secret.md"}),
-                       ("obsidian_append_to_note", {"path": "secret.md", "text": "x"}), ("obsidian_set_visibility", {"path": "secret.md", "public": False})]:
-        assert "write" in h.fail(t, tool, **args), tool
+                       ("obsidian_append_to_note", {"path": "secret.md", "text": "x"}), ("obsidian_set_visibility", {"path": "secret.md", "public": False}),
+                       ("obsidian_update_note", {"path": "secret.md", "content": "x", "expected_sha": "0" * 64}),
+                       ("obsidian_move_note", {"src": "secret.md", "dst": "y.md"})]:
+        assert "has no 'write' scope" in h.fail(t, tool, **args), tool
     assert h.git("rev-parse", "HEAD") == before and not (h.work / "x.md").exists()
 
 
@@ -590,3 +600,34 @@ def test_an_adversarial_heading_does_not_freeze_the_server(h):
     anon_started = time.perf_counter()
     assert h.con.client().get("/healthz").status_code == 200
     assert time.perf_counter() - started < 3 and time.perf_counter() - anon_started < 1
+
+
+# --- behaviours the stage 9 mutation audit found NOT covered ----------------------------------------------------
+def test_append_with_a_stale_expected_sha_is_a_conflict_and_changes_nothing(h):
+    t = h.token()
+    note = h.ok(t, "obsidian_read_note", path="Linker.md")
+    h.ok(t, "obsidian_append_to_note", path="Linker.md", text="first")
+    before = h.read("Linker.md")
+    msg = h.fail(t, "obsidian_append_to_note", path="Linker.md", text="second", expected_sha=note["sha"])
+    assert "Conflict" in msg and h.read("Linker.md") == before
+
+
+def test_updating_a_note_that_already_has_a_bom_still_needs_confirmation_to_publish(h):
+    t = h.token()
+    (h.work / "bom.md").write_bytes(b"\xef\xbb\xbf# private bom note\r\n")
+    h.git("add", "bom.md")
+    h.runner.run(h.work, *IDENT, "commit", "-qm", "bom", "--no-verify")
+    h.con.registry.get("main").index.update_files(["bom.md"])
+    note = h.ok(t, "obsidian_read_note", path="bom.md")
+    assert "PUBLISH" in h.fail(t, "obsidian_update_note", path="bom.md", content="---\npublish: true\n---\n# x\n", expected_sha=note["sha"])
+    assert h.read("bom.md") == b"\xef\xbb\xbf# private bom note\r\n"
+
+
+def test_an_unreadable_note_cannot_be_read_over_mcp(h):
+    t = h.token(scopes=("read",))
+    (h.work / "huge.md").write_bytes(b"x" * 2_100_000)
+    h.con.registry.get("main").index.update_files(["huge.md"])
+    listing = {n["path"]: n for n in h.ok(t, "obsidian_list_notes", limit=200)["notes"]}
+    assert "huge.md" in listing and listing["huge.md"]["visibility"]["public"] is False
+    msg = h.fail(t, "obsidian_read_note", path="huge.md")
+    assert "cannot be read" in msg and "oversize" in msg

@@ -61,7 +61,9 @@ def test_the_app_is_only_reachable_through_caddy_and_runs_hardened(compose):
     assert app["cap_drop"] == ["ALL"] and set(app["cap_add"]) == {"CHOWN", "SETUID", "SETGID"}
     assert "no-new-privileges:true" in app["security_opt"] and "no-new-privileges:true" in caddy["security_opt"]
     assert caddy["cap_drop"] == ["ALL"] and caddy["cap_add"] == ["NET_BIND_SERVICE"]
-    assert app["env_file"] == ".env" and app["environment"]["TRUSTED_PROXIES"] == "172.30.0.0/24"
+    assert app["env_file"] == ".env"
+    assert app["environment"]["TRUSTED_PROXIES"] == "172.30.0.2", "trust Caddy's address only, not the whole bridge"
+    assert app["mem_limit"] and app["pids_limit"], "an unbounded container turns one bad note into a host-wide OOM"
     assert caddy["networks"]["app-net"]["ipv4_address"] == "172.30.0.2"
     subnet = compose["networks"]["app-net"]["ipam"]["config"][0]["subnet"]
     assert subnet == "172.30.0.0/24" and app["networks"]["app-net"]["ipv4_address"].startswith("172.30.0.")
@@ -93,7 +95,7 @@ def test_the_image_is_built_safely():
     assert 'ENTRYPOINT ["docker-entrypoint.sh"]' in dockerfile and "gosu" in dockerfile and "git " in dockerfile
     assert '"--port", "8000"' in dockerfile and "--workers" not in dockerfile
     entry = (ROOT / "docker-entrypoint.sh").read_text()
-    assert "exec gosu app" in entry and "chown -R" in entry and "/vaults" not in entry.replace("# ", "").split("chown")[1]
+    assert "PUID" in entry and "refusing" in entry and "exec gosu app" in entry and "chown -R" in entry and "/vaults" not in entry.replace("# ", "").split("chown")[1]
     assert (ROOT / "docker-entrypoint.sh").stat().st_mode & 0o111, "entrypoint must be executable"
     ignore = (ROOT / ".dockerignore").read_text().split()
     for secret in (".env", "secrets", "data", ".git", "*.db"):
@@ -114,3 +116,35 @@ def test_env_example_documents_every_setting_and_ships_no_secret():
 def test_gitignore_keeps_secrets_out_of_the_repo():
     ignored = (ROOT / ".gitignore").read_text().split()
     assert ".env" in ignored and "secrets/" in ignored and "data/" in ignored
+
+
+@pytest.mark.parametrize("puid,pgid,ok", [("1000", "1000", True), ("0", "1000", False), ("1000", "0", False), ("abc", "1000", False), ("", "", True), ("1000;id", "1000", False)])
+def test_the_entrypoint_refuses_root_and_junk_ids(tmp_path, puid, pgid, ok):
+    """Run the real script with fake groupmod/usermod/gosu/stat/chown/id so only its decisions are exercised."""
+    import os
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fakes = {
+        "id": 'echo 0', "groupmod": "true", "usermod": "true", "chown": "true",
+        "stat": f"echo {puid or 1000}", "gosu": 'shift; echo "RAN:$*"',
+    }
+    for name, body in fakes.items():
+        script = bin_dir / name
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o755)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    if puid or pgid:
+        env |= {"PUID": puid, "PGID": pgid}
+    result = subprocess.run(["sh", str(ROOT / "docker-entrypoint.sh"), "echo", "started"], capture_output=True, text=True, env=env, timeout=20, check=False)
+    if ok:
+        assert result.returncode == 0 and "RAN:echo started" in result.stdout, result
+    else:
+        assert result.returncode != 0 and "RAN" not in result.stdout and "refusing" in result.stderr, result
+
+
+def test_the_docs_do_not_promise_a_webhook_that_does_not_exist():
+    readme = (ROOT / "README.md").read_text()
+    caddy = (ROOT / "Caddyfile").read_text()
+    assert "/hooks" not in readme and "/hooks" not in caddy

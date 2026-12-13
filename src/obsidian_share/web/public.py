@@ -146,6 +146,8 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
 
     def scope_of(request: Request) -> _Scope:
         slug = _slug(request)
+        if slug is not None and not provider.multi_vault:
+            raise _not_found()  # /v/{slug} exists only while multi-vault is switched on
         vault = provider.vault(slug)
         if vault is None:
             raise _not_found()

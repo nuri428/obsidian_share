@@ -67,6 +67,7 @@ class VaultRegistry:
         self._failures: dict[str, str] = {}
         self._building: set[str] = set()
         self._slug_locks: dict[str, asyncio.Lock] = {}
+        self._removals: dict[str, int] = {}  # completed remove() calls per slug (see replace())
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._started = False
@@ -191,7 +192,12 @@ class VaultRegistry:
     async def replace(self, config: VaultConfig, warnings: tuple[str, ...] = ()) -> VaultRuntime:
         """Rebuild a vault and swap it in atomically (hot reload after a SOURCE change; use
         ``reconfigure`` for sync settings, which does not rebuild the index)."""
+        seen = self._removals.get(config.slug, 0)
         async with self._slug_lock(config.slug):
+            if self._removals.get(config.slug, 0) != seen:
+                # a remove() finished while this call was queued: do not bring the vault back (its
+                # database row is gone, so it would linger as a ghost until the next restart)
+                raise KeyError(config.slug)
             new = await asyncio.to_thread(self.build, config, warnings)
             with self._lock:
                 old = self._runtimes.get(config.slug)
@@ -218,6 +224,7 @@ class VaultRegistry:
                 self._runtimes = MappingProxyType({k: v for k, v in self._runtimes.items() if k != slug})
             if old is not None:
                 await old.stop()
+            self._removals[slug] = self._removals.get(slug, 0) + 1  # after the stop: see replace()
 
     def _runtime(self, slug: str) -> VaultRuntime:
         runtime = self._runtimes.get(slug)

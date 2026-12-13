@@ -88,6 +88,28 @@ def test_traversal_attempts_are_404(client, path):
     assert client.get(path).status_code == 404
 
 
+def test_hidden_symlinked_and_outside_files_that_really_exist_are_never_served(tmp_path):
+    """The 404s above could also happen because nothing exists there. Here the targets EXIST (and say
+    ``publish: true``): only the guards can be what stops them."""
+    vault = tmp_path / "vault"
+    write(vault, "Home.md", "---\npublish: true\n---\nhome")
+    write(vault, ".obsidian/app.md", "---\npublish: true\n---\nobsidian secret")
+    write(vault, ".git/info.md", "---\npublish: true\n---\ngit secret")
+    write(tmp_path, "outside.md", "---\npublish: true\n---\noutside secret")
+    write(vault, "attachments/outside.png", b"x")
+    (vault / "link.md").symlink_to(tmp_path / "outside.md")
+    (vault / "dirlink").symlink_to(tmp_path, target_is_directory=True)
+    (vault / "attachments" / "linked.png").symlink_to(tmp_path / "outside.md")
+    client = make_client(vault)
+    for path in ["/n/.obsidian/app", "/n/.git/info", "/n/link", "/n/dirlink/outside", "/n/..%2foutside",
+                 "/assets/.obsidian/app.md", "/assets/link.md", "/assets/attachments/linked.png", "/assets/.git/info.md"]:
+        response = client.get(path)
+        assert response.status_code == 404 and b"secret" not in response.content, path
+    assert client.get("/n/Home").status_code == 200
+    assert "secret" not in client.get("/api/search", params={"q": "secret"}).text
+    assert "outside" not in str(client.get("/api/graph").json())
+
+
 def test_nfd_url_resolves_korean_note(client):
     nfd = unicodedata.normalize("NFD", "한글")
     assert client.get("/n/" + quote(nfd)).status_code == 200
@@ -175,3 +197,23 @@ def test_multi_vault_prefix_routes_and_links(vault_root):
     assert client.get("/v/nope/").status_code == 404
     assert client.get("/v/nope/n/Home").status_code == 404
     assert client.get("/n/Home").status_code == 200  # alias to the default vault
+
+
+def test_a_private_note_that_links_to_a_public_one_never_shows_up_in_its_backlinks(tmp_path):
+    write(tmp_path, "Public.md", "---\npublish: true\n---\n# Public\nbody")
+    write(tmp_path, "Diary.md", "---\npublish: false\n---\n# My secret diary\nI think about [[Public]] a lot")
+    write(tmp_path, "Friend.md", "---\npublish: true\n---\n# Friend\nsee [[Public]]")
+    client = make_client(tmp_path)
+    page = client.get("/n/Public").text
+    assert "Friend" in page, "a public backlink is listed"
+    assert "diary" not in page.lower() and "Diary" not in page, "a private backlink must not leak its title"
+    assert "diary" not in str(client.get("/api/graph").json()).lower()
+
+
+def test_slug_routes_exist_only_while_multi_vault_is_on(vault_root):
+    off = make_client(vault_root, multi=False)
+    for path in ["/v/main/", "/v/main/n/Home", "/v/main/api/graph", "/v/main/api/search?q=home"]:
+        assert off.get(path).status_code == 404, path
+    assert off.get("/").status_code == 200 and off.get("/n/Home").status_code == 200, "the default aliases keep working"
+    on = make_client(vault_root, multi=True)
+    assert on.get("/v/main/n/Home").status_code == 200 and on.get("/v/main/api/graph").status_code == 200

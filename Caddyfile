@@ -12,8 +12,8 @@
 		-Server
 	}
 
-	# Optional hardening: only let your own network reach the console and the webhooks.
-	# @console path /admin /admin/* /hooks/*
+	# Optional hardening: only let your own network reach the admin console.
+	# @console path /admin /admin/*
 	# @outsiders not remote_ip 203.0.113.0/24 192.0.2.7
 	# respond @console @outsiders 403
 

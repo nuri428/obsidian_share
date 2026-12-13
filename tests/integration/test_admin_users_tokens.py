@@ -269,9 +269,9 @@ def test_audit_page_lists_filters_paginates_and_escapes(con):
         s.add(AuditLog(actor="<script>alert(1)</script>", action="x.xss", target="<img src=x onerror=alert(1)>"))
         s.commit()
     first = con.admin.get("/admin/audit")
-    assert first.status_code == 200 and first.text.count("<tr>") <= 52
+    assert first.status_code == 200 and first.text.count("<tr>") == 51, "a header row and exactly one page of 50"
     assert "<script>alert(1)</script>" not in first.text and "<img src=x" not in first.text
-    assert "&lt;script&gt;" in first.text or "x.xss" in first.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in first.text, "the hostile actor is shown, escaped"
     second = con.admin.get("/admin/audit?page=2")
     assert second.status_code == 200 and "item-" in second.text and first.text != second.text
     filtered = con.admin.get("/admin/audit?action=test.")

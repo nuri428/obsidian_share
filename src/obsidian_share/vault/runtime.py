@@ -119,7 +119,7 @@ class VaultRuntime:
         self.index.set_rules(rules)
 
     def kick(self) -> None:
-        """Ask the background loop to sync now (webhook / 'sync now')."""
+        """Ask the background loop to sync now (the console's "지금 동기화" button)."""
         if self.loop is not None:
             self.loop.kick()
 

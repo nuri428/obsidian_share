@@ -117,7 +117,7 @@ def test_setup_enforces_the_password_policy_and_confirmation(client, password):
 def test_setup_token_guessing_is_throttled(client):
     for _ in range(12):
         do_setup(client, token="guess-guess-guess")
-    assert do_setup(client).status_code in (403, 429), "even the right token is refused while locked"
+    assert do_setup(client).status_code == 429, "even the right token is refused while locked"
 
 
 # --- login ----------------------------------------------------------------------------------------------
@@ -213,7 +213,7 @@ def test_logout_needs_csrf_and_really_ends_the_session(admin):
     stale = admin.cookies.get("session")
     done = post(admin, "/admin/logout", {"csrf_token": token})
     assert done.status_code == 303 and done.headers["location"] == "/admin/login"
-    assert "session=" in done.headers["set-cookie"] and ("Max-Age=0" in done.headers["set-cookie"] or "expires" in done.headers["set-cookie"].lower())
+    assert "session=" in done.headers["set-cookie"] and "Max-Age=0" in done.headers["set-cookie"]
     admin.cookies.set("session", stale)  # replaying the old cookie must not work
     assert admin.get("/admin/").status_code == 303
 
@@ -225,8 +225,8 @@ def test_a_garbage_session_cookie_is_just_anonymous(client):
 
 
 def test_get_requests_never_change_state(admin):
-    for path in ("/admin/logout", "/admin/setup"):
-        assert admin.get(path).status_code in (404, 405, 303)
+    for path, expected in {"/admin/logout": 405, "/admin/setup": 404}.items():
+        assert admin.get(path).status_code == expected, path
     assert admin.get("/admin/").status_code == 200
 
 
@@ -263,3 +263,27 @@ def test_security_events_are_audited_without_secrets(tmp_path):
     blob = " ".join(f"{r.actor} {r.target} {r.detail}" for r in rows)
     assert PW not in blob and "wrong password entirely" not in blob and TOKEN not in blob
     assert all(r.ip for r in rows)
+
+
+def test_without_an_origin_header_only_a_same_origin_referer_is_accepted(client):
+    do_setup(client)
+    token = csrf_of(client.get("/admin/login").text)
+    data = {"csrf_token": token, "username": "nuri", "password": PW}
+    for referer in [
+        "https://evil.example.com/admin/login",       # another site
+        ORIGIN + ".evil.example.com/admin/login",      # look-alike: our origin as a PREFIX of a foreign host
+        ORIGIN + "@evil.example.com/",                 # userinfo trick
+        "http://localhost:8001/admin/login",           # same host, other port
+        "",                                            # empty
+    ]:
+        res = client.post("/admin/login", data=data, headers={"Referer": referer})
+        assert res.status_code == 403, referer
+    assert client.post("/admin/login", data=data, headers={"Referer": ORIGIN + "/"}).status_code == 303
+    assert client.post("/admin/login", data=data, headers={"Referer": ORIGIN}).status_code == 303
+
+
+def test_a_present_origin_wins_over_a_friendly_referer(client):
+    do_setup(client)
+    data = {"csrf_token": csrf_of(client.get("/admin/login").text), "username": "nuri", "password": PW}
+    res = client.post("/admin/login", data=data, headers={"Origin": "https://evil.example.com", "Referer": ORIGIN + "/admin/login"})
+    assert res.status_code == 403

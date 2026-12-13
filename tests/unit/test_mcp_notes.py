@@ -209,3 +209,20 @@ def test_zero_width_characters_cannot_disguise_a_blocked_folder():
     for sneaky in [".git\u200b/x.md", ".g\u200bit/x.md", ".obsidian\u2060/x.md", "a/.\u200dgit/config.md"]:
         with pytest.raises(PathError):
             normalize_rel(sneaky)
+
+
+def test_a_symlink_that_points_inside_the_vault_is_not_written_through(tmp_path):
+    (tmp_path / "real.md").write_text("original")
+    (tmp_path / "link.md").symlink_to(tmp_path / "real.md")
+    with pytest.raises(NoteWriteError, match="symbolic link"):
+        atomic_write(tmp_path, "link.md", b"overwritten")
+    assert (tmp_path / "real.md").read_text() == "original"
+    assert (tmp_path / "link.md").is_symlink()
+
+
+def test_a_symlinked_parent_directory_is_not_written_through(tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "dir").symlink_to(tmp_path / "real", target_is_directory=True)
+    with pytest.raises(NoteWriteError):
+        atomic_write(tmp_path, "dir/new.md", b"x")
+    assert list((tmp_path / "real").iterdir()) == []

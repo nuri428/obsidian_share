@@ -4,7 +4,7 @@
 the directory (no git is ever executed). With ``--sync`` the vault is loaded through the
 ``VaultRegistry``: an existing clone is adopted in place and pulled/pushed in the background,
 subject to every safety check (a hostile or unsyncable repo is served read-only instead).
-The DB-backed multi-vault service (admin console, MCP) is wired in later stages.
+``run`` is the production entry point: database, admin console and MCP, configured by environment variables.
 """
 
 from __future__ import annotations

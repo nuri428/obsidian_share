@@ -69,7 +69,8 @@ def test_a_slow_mcp_read_does_not_stall_the_rest_of_the_server(h, monkeypatch):
     worker.start()
     time.sleep(0.25)
     started = time.perf_counter()
-    assert h.con.client().get("/healthz").status_code == 200
+    # the SAME client => the same event loop (every TestClient owns its own loop, which would hide the stall)
+    assert h.client.get("/healthz").status_code == 200
     health = time.perf_counter() - started
     worker.join(30)
     assert done.is_set() and health < 0.5, f"/healthz had to wait {health:.2f}s behind an MCP read"

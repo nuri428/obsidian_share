@@ -68,7 +68,8 @@ def test_deleted_note_stops_being_served_and_cache_is_invalidated(setup):
 def test_graph_tooltip_labels_are_escaped_in_js():
     js = (Path(__file__).parents[2] / "src/obsidian_share/static/js/graph.js").read_text()
     assert '.nodeLabel("title")' not in js
-    assert "escapeHtml" in js or "textContent" in js
+    assert '.nodeLabel(function (n) { return escapeHtml(n.title); })' in js, "the only HTML sink is escaped"
+    assert "innerHTML" not in js
 
 
 def test_weak_and_wildcard_if_none_match(setup):

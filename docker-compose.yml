@@ -12,7 +12,7 @@ services:
       DATA_DIR: /data
       VAULTS_ROOT: /vaults
       VAULT_PATH: /vaults/main            # an already-cloned vault, registered as "main" on first start
-      TRUSTED_PROXIES: 172.30.0.0/24      # the Caddy container: only then is X-Forwarded-For believed
+      TRUSTED_PROXIES: 172.30.0.2         # exactly the Caddy container (see networks below): only it is believed
       PUID: ${PUID:-1000}                 # the host user that owns HOST_VAULT_DIR
       PGID: ${PGID:-1000}
     volumes:
@@ -22,6 +22,8 @@ services:
       app-net:
         ipv4_address: 172.30.0.10
     # no `ports:` on purpose: the only way in is Caddy
+    mem_limit: 1g                         # one hostile note must not take the whole host down with it
+    pids_limit: 256
     cap_drop: [ALL]
     cap_add: [CHOWN, SETUID, SETGID]      # exactly what the entrypoint needs before it drops root
     security_opt: ["no-new-privileges:true"]

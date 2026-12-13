@@ -237,11 +237,23 @@ async def test_replace_racing_remove_does_not_resurrect_the_vault(tmp_path, runn
     root = registry.get("main").root
     replaced = asyncio.create_task(registry.replace(local("main", root, sync=FAST, name="X")))
     await registry.remove("main")
-    new = await replaced
-    live = registry.get("main")
-    assert all(r.task is None or r.task.done() for r in [new] if r is not live)
-    await registry.remove("main")
+    with pytest.raises(KeyError):
+        await replaced  # queued behind the remove: it must be refused, not applied
+    assert registry.get("main") is None, "a replace that raced a remove must not bring the vault back"
+    await registry.stop()
+
+
+@pytest.mark.asyncio
+async def test_replace_still_works_for_a_vault_that_failed_to_load_earlier(tmp_path, runner, origin):
+    """update_source uses replace() as an upsert to retry a vault that is not registered: that must keep working."""
+    registry = new_registry(tmp_path)
+    await registry.start()
     assert registry.get("main") is None
+    runtime = await registry.replace(local("main", adopt_dir(tmp_path, runner, origin), sync=FAST))
+    assert registry.get("main") is runtime
+    await registry.remove("main")
+    again = await registry.replace(local("main", runtime.root, sync=FAST))  # AFTER the remove finished: allowed
+    assert registry.get("main") is again
     await registry.stop()
 
 

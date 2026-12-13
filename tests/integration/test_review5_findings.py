@@ -33,13 +33,20 @@ def auth(factory) -> AuthService:
 
 
 # 1 ---------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("blank", ["", "   ", "short", "x" * 15])
-def test_blank_or_tiny_setup_tokens_are_rejected_or_disabled(blank):
-    try:
-        settings = AppSettings(_env_file=None, secret_key=KEY, setup_token=blank)
-    except ValueError:
-        return
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_a_blank_setup_token_disables_setup(blank):
+    settings = AppSettings(_env_file=None, secret_key=KEY, setup_token=blank)
     assert settings.setup_token is None, "a blank token must disable setup, never match a blank guess"
+
+
+@pytest.mark.parametrize("tiny", ["short", "x" * 15])
+def test_a_tiny_setup_token_is_refused_at_startup(tiny):
+    with pytest.raises(ValueError, match="at least 16"):
+        AppSettings(_env_file=None, secret_key=KEY, setup_token=tiny)
+
+
+def test_a_sixteen_character_setup_token_is_accepted():
+    assert AppSettings(_env_file=None, secret_key=KEY, setup_token="x" * 16).setup_token is not None
 
 
 def test_setup_stays_closed_with_a_blank_token(tmp_path):
