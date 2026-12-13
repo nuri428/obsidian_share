@@ -18,6 +18,7 @@ from obsidian_share.core.slug import SlugError, validate_slug
 from obsidian_share.sync.gitcmd import validate_remote_url
 from obsidian_share.sync.repo import validate_branch
 from obsidian_share.sync.settings import SYNC_OWNERS, SyncSettings
+from obsidian_share.vault.parser import tag_is_recognised
 from obsidian_share.vault.profiles import (
     DEFAULT_PRIVATE_TAGS,
     DEFAULT_WIKI_DIR,
@@ -93,6 +94,9 @@ def parse_tags(text: str, label: str) -> list[str]:
     raw = parse_list(text.replace("#", ""), limit=MAX_TAGS, max_len=50, label=label)
     if any(not _TAG.fullmatch(t) for t in raw):
         raise FormError([f"{label}에는 글자, 숫자, '_', '-', '/'만 쓸 수 있습니다"])
+    if unreadable := [t for t in raw if not tag_is_recognised(t)]:
+        # a tag the body parser cannot find would protect (or publish) nothing, silently
+        raise FormError([f"{label}: 본문에서 #태그로 인식되지 않는 값입니다(숫자로만 된 태그이거나 너무 깊게 중첩된 태그): {', '.join(unreadable)}"])
     return raw
 
 

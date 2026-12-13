@@ -518,9 +518,9 @@ class NoteService:
         def exists(path: str) -> str | None:
             return snap.canonical_note(path) or snap.canonical_asset(path)
 
-        def fix_links(text: str, *, old: str, new: str) -> str:
+        def fix_links(text: str, *, old: str, new: str, wikilinks: bool = True) -> str:
             """[[wikilinks]] by name, then standard [text](path) links by path, for a note moving old -> new."""
-            by_name = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
+            by_name = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target) if wikilinks else text
             return rewrite_markdown_links(by_name, old_path=old, new_path=new, moved={src_rel: dst_rel}, exists=exists)
 
         def exists_after(path: str) -> str | None:
@@ -602,7 +602,7 @@ class NoteService:
             rec = snap.get(src_rel)
             if rec is None:
                 return False
-            moved_text = fix_links(rec.text, old=src_rel, new=dst_rel)
+            moved_text = fix_links(rec.text, old=src_rel, new=dst_rel, wikilinks=update_links)
             return links_changed_meaning(relative_links(rec.parsed), relative_links(parse_note(moved_text)), old=src_rel, new=dst_rel)
 
         linked_here = set(candidates)
@@ -628,7 +628,7 @@ class NoteService:
             if dst_abs.exists() or (runtime.root / dst_rel).exists():
                 raise NoteWriteError(f"Destination already exists: {dst_rel}.")
             # the bytes that will really be written: the guard must judge THEM (a rewritten link can change what hides a note)
-            own = fix_links(src_text, old=src_rel, new=dst_rel)
+            own = fix_links(src_text, old=src_rel, new=dst_rel, wikilinks=update_links)  # without update_links: path links only
             self._guard_publication(runtime, dst_rel, own, original=src_read.data, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
             plan: list[tuple[str, bytes, bytes]] = []  # decide every rewrite BEFORE touching the disk
             if runtime.repo is not None and (late := runtime.repo.changed_among([src_rel, *linkers])):

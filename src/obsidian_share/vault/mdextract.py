@@ -31,6 +31,16 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif")
 
 
 @dataclass(frozen=True)
+class WikiRef:
+    """A ``[[target#heading|alias]]`` (or ``![[...]]``) exactly as the renderer reads it."""
+
+    target: str
+    heading: str | None
+    alias: str | None
+    embed: bool
+
+
+@dataclass(frozen=True)
 class RawLink:
     href: str
     text: str
@@ -40,6 +50,7 @@ class RawLink:
 @dataclass(frozen=True)
 class MarkdownRead:
     links: list[RawLink]
+    wikilinks: list[WikiRef]  # inline and block ones, in document order; never the ones inside code
     # The text an anonymous reader can read: link destinations, reference definitions and the targets of
     # wikilinks are not in it (a page renders them away), so public search must not match or quote them.
     text: str
@@ -82,7 +93,10 @@ def _wikilink_rule(state: Any, silent: bool) -> bool:
     if not silent:
         token = state.push("wikilink", "", 0)
         token.content = (match.group(4) or "").strip() or match.group(2).strip()  # the label the page shows
-        token.meta = {"raw": f"{match.group(2)}#{match.group(3) or ''}"}  # target and heading: never shown
+        token.meta = {
+            "raw": f"{match.group(2)}#{match.group(3) or ''}",  # target and heading: never shown
+            "ref": WikiRef(match.group(2).strip(), (match.group(3) or "").strip() or None, None if match.group(4) is None else match.group(4).strip(), match.group(1) == "!"),
+        }
     state.pos = match.end()
     return True
 
@@ -97,6 +111,10 @@ def _note_embed_rule(state: Any, start: int, end: int, silent: bool) -> bool:
     if not silent:
         token = state.push("note_embed", "", 0)
         token.map = [start, start + 1]
+        token.meta = {
+            "raw": line,
+            "ref": WikiRef(match.group(1).strip(), (match.group(2) or "").strip() or None, None if match.group(3) is None else match.group(3).strip(), True),
+        }
     state.line = start + 1
     return True
 
@@ -120,6 +138,7 @@ def read_markdown(body: str) -> MarkdownRead:
     """Links and visible text of ``body`` in document order. Raises on a parser failure: the caller
     decides how to degrade."""
     found: list[RawLink] = []
+    wikilinks: list[WikiRef] = []
     visible: list[str] = []
     tag_lines: list[str] = []
     joined_lines: list[str] = []
@@ -129,6 +148,10 @@ def read_markdown(body: str) -> MarkdownRead:
     for block in _parser().parse(body):
         if block.type == "heading_open":
             in_h1 = h1 is None and block.tag == "h1"
+            continue
+        if block.type == "note_embed":  # ![[note]] on a line of its own: a page it embeds, and text the page never shows
+            hidden.append(str((block.meta or {}).get("raw", "")))
+            wikilinks.append((block.meta or {})["ref"])
             continue
         if block.type in ("fence", "code_block", "math_block", "math_block_label"):
             visible.append(block.content)
@@ -158,6 +181,7 @@ def read_markdown(body: str) -> MarkdownRead:
                         found.append(RawLink(href, "".join(pieces).strip(), image=False))
             elif kind == "image":
                 alt = plain_text(child.children)  # what the page shows, never the markup of the alt
+                hidden.append(alt)  # an alt is not shown with a served image: a private marker in it still hides the page
                 src = _attr(child, "src")
                 hidden.append(f"{src or ''} {_attr(child, 'title') or ''}")
                 if src:
@@ -175,6 +199,7 @@ def read_markdown(body: str) -> MarkdownRead:
                     joined_line.append(child.content)
                 if kind == "wikilink":
                     hidden.append(str((child.meta or {}).get("raw", "")))
+                    wikilinks.append((child.meta or {})["ref"])
             elif kind in ("softbreak", "hardbreak"):
                 add(" ")
                 tag_line.append("\n")
@@ -187,7 +212,7 @@ def read_markdown(body: str) -> MarkdownRead:
         visible.append(text)
         if in_h1:
             h1, in_h1 = text.strip(), False
-    return MarkdownRead(found, "\n".join(visible), h1 or "", "\n".join(tag_lines), "\n".join(joined_lines), "\n".join(hidden))
+    return MarkdownRead(found, wikilinks, "\n".join(visible), h1 or "", "\n".join(tag_lines), "\n".join(joined_lines), "\n".join(hidden))
 
 
 def extract_markdown_links(body: str) -> list[RawLink]:

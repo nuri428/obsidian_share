@@ -40,22 +40,6 @@ MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: un
 MAX_TAG_DEPTH = 8
 
 
-_MD_LINK_TEXT = re.compile(r"!?\[([^\[\]\n]{0,300})\]\([^)\n]{0,1000}\)")
-_WIKI_LABEL = re.compile(r"!?\[\[([^\[\]|#\n]{1,300})(?:#[^\[\]|\n]*)?(?:\|([^\[\]\n]*))?\]\]")
-
-
-_ANY_DEST = re.compile(r"\]\([^)\n]{0,1000}\)")
-
-
-def _plain_heading(text: str) -> str:
-    """A raw heading line as the page shows it, for notes the Markdown parser did not read: link and wikilink
-    markup reduced to the visible label. A destination or wikilink target never becomes a title, whatever the
-    nesting: every ``](...)`` goes, then every bracket."""
-    text = _WIKI_LABEL.sub(lambda m: (m.group(2) if m.group(2) is not None else m.group(1)).strip(), text)
-    text = _ANY_DEST.sub("]", text)
-    return re.sub(r"\\(?=[\[\]])|[\[\]]", "", text).strip()
-
-
 def heading_title(raw: str) -> str:
     """Heading text without the optional closing #s (CommonMark: they must follow a space)."""
     text = raw.rstrip(" \t")
@@ -101,8 +85,7 @@ class ParsedNote:
             return fm_title.strip()
         if self.h1_text is not None:
             return self.h1_text or fallback
-        match = _H1.search(_strip_code(self.body))
-        return (_plain_heading(heading_title(match.group(1))) or fallback) if match else fallback
+        return fallback  # too big for the Markdown parser: a title guessed from raw text could print a private destination
 
 
 def _fenced_lines_removed(text: str) -> str:
@@ -360,6 +343,21 @@ def _read_markdown(body: str) -> MarkdownRead | None:
     return None
 
 
+def markdown_wikilinks(text: str) -> list[tuple[str, str | None, str | None, bool]] | None:
+    """Every ``[[wikilink]]`` and ``![[embed]]`` as ``(target, heading, alias, embed)`` in document order, read as the
+    renderer reads the note; None when the note is too big for the parser. ``move_note`` uses it to prove edits."""
+    _frontmatter, raw_body, _readable = _load_frontmatter(text.removeprefix("\ufeff"))
+    body, _removed = _strip_comments(raw_body)
+    read = _read_markdown(body)
+    return None if read is None else [(ref.target, ref.heading, ref.alias, ref.embed) for ref in read.wikilinks]
+
+
+def tag_is_recognised(tag: str) -> bool:
+    """Can ``#tag`` be written in a note body and be found again? A configured private tag that cannot (``2026``:
+    numbers only; one nested deeper or longer than the limits) would silently protect nothing."""
+    return bool(_TAG.fullmatch("#" + tag)) and bool(_expand_nested(tag))
+
+
 def markdown_hrefs(text: str) -> list[tuple[str, bool]] | None:
     """Every link and image destination (``(href, is_image)``) in document order, read exactly as the renderer
     reads the note (front matter and comments removed first); None when the note is too big for the parser.
@@ -372,7 +370,7 @@ def markdown_hrefs(text: str) -> list[tuple[str, bool]] | None:
 
 def _fallback_links(body: str) -> list[RawLink]:
     return [
-        RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")
+        RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=False)  # no images: they would publish files
         for m in MD_LINK.finditer(_strip_code(body))
     ]
 
@@ -385,16 +383,27 @@ def _wikilink_target(raw: str, *, has_alias: bool) -> str:
     return text
 
 
-def _extract_links(scannable: str, raw_links: list[RawLink]) -> tuple[WikiLink, ...]:
-    links = [
-        WikiLink(
-            target=_wikilink_target(m.group(2), has_alias=m.group(4) is not None),
-            alias=(m.group(4) or "").strip() or None,
-            heading=(m.group(3) or "").strip() or None,
-            embed=m.group(1) == "!",
-        )
-        for m in _WIKILINK.finditer(scannable)
-    ]
+def _extract_links(scannable: str, read: MarkdownRead | None, raw_links: list[RawLink]) -> tuple[WikiLink, ...]:
+    if read is not None:
+        links = [
+            WikiLink(
+                target=_wikilink_target(ref.target, has_alias=ref.alias is not None),
+                alias=ref.alias or None, heading=ref.heading, embed=ref.embed,
+            )
+            for ref in read.wikilinks
+        ]
+    else:
+        # No authoritative reading (too big for the parser, or it failed): the regex still gives backlinks and
+        # graph edges, but an embed found this way must never publish an attachment (it may sit in a code sample)
+        links = [
+            WikiLink(
+                target=_wikilink_target(m.group(2), has_alias=m.group(4) is not None),
+                alias=(m.group(4) or "").strip() or None,
+                heading=(m.group(3) or "").strip() or None,
+                embed=False,
+            )
+            for m in _WIKILINK.finditer(scannable)
+        ]
     for raw in raw_links:
         target = parse_target(raw.href)
         if target is None:
@@ -472,8 +481,10 @@ def parse_note(text: str) -> ParsedNote:
     h1_text = read.h1 if read is not None else None
     # Tags come from what the RENDERER shows outside code (so a `#private` the page prints is a tag, and one in
     # a code sample is not); parts it does not show can only hide a page. Past the parser's limits: the regexes.
-    tag_source = read.tag_text if read is not None else _visible_for_tags(scannable)
-    hidden_source = read.hidden_text if read is not None else scannable
+    # Without the parser nothing in the body may grant publication (a #public in a code sample would): only the
+    # front matter can. Whatever the regex reads still counts, as a reason to HIDE the note.
+    tag_source = read.tag_text if read is not None else ""
+    hidden_source = (read.hidden_text + "\n" if read is not None else "") + scannable
     joined_source = read.tag_text_joined if read is not None else ""
     tags = _extract_tags(tag_source, fm)
     comment_only: frozenset[str] = frozenset()
@@ -498,7 +509,7 @@ def parse_note(text: str) -> ParsedNote:
         body=body,
         bad_frontmatter=not ok,
         comment_tags=frozenset(comment_only),
-        links=_extract_links(scannable, raw_links),
+        links=_extract_links(scannable, read, raw_links),
         public_text=visible_text,
         h1_text=h1_text,
         tags=tags,

@@ -349,3 +349,34 @@ def test_when_the_verification_budget_runs_out_nothing_is_edited_wrongly(monkeyp
     full = moved_to_arch(text)
     assert all(f"[l{i}](../arch/dst.md)" in full for i in range(30)), "with the normal budget they are all rewritten"
     assert all(f"[c{i}](src.md)" in out for i in range(30)), "code is never edited, whatever the budget"
+
+
+# --- wikilink rewriting is proven with the renderer's reading too (0.1.0 review) --------------------------------------------------------
+def rename_old_to_new(text: str) -> str:
+    from obsidian_share.mcp.notes import rewrite_wikilinks
+
+    return rewrite_wikilinks(text, source="Old.md", resolves=lambda raw: "Old.md" if raw.strip() == "Old" else None, new_target=lambda raw: "New")
+
+
+def test_only_wikilinks_the_page_shows_are_rewritten_and_everything_else_stays_byte_for_byte():
+    literal = "---\ntitle: about [[Old]]\n---\n"
+    untouched = [
+        literal + "body\n",
+        "    [[Old]] in an indented code sample\n",
+        "```\n[[Old]]\n```\n",
+        "`[[Old]]` in a span\n",
+        "%% [[Old]] in a comment %%\n",
+        "<!-- [[Old]] in an html comment -->\n",
+        "\\[[Old]] escaped\n",
+    ]
+    for text in untouched:
+        assert rename_old_to_new(text) == text, repr(text)
+    real = "see [[Old]] and ![[Old]] and [[Old#Head|label]]\n"
+    assert rename_old_to_new(literal + real) == literal + "see [[New]] and ![[New]] and [[New#Head|label]]\n"
+
+
+def test_wikilinks_of_a_note_too_big_for_the_parser_are_left_alone():
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS
+
+    text = "see [[Old]]\n" + "x " * (MAX_TOKEN_PARSE_CHARS // 2 + 5)
+    assert rename_old_to_new(text) == text

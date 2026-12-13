@@ -150,12 +150,13 @@ def test_public_search_does_find_the_visible_text_of_links_aliases_footnotes_cod
         assert [h["path"] for h in snap.search(word, public_only=True)] == ["wiki/page.md"], word
 
 
-def test_a_note_too_large_to_read_with_the_parser_is_searchable_by_title_only_in_public(tmp_path):
+def test_a_note_too_large_for_the_parser_is_searchable_by_path_only_in_public(tmp_path):
     from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS
 
     snap = _wiki(tmp_path, "# Huge title\n" + "bodyword " * (MAX_TOKEN_PARSE_CHARS // 9 + 10) + "\n[x](../raw/quokka-salary.md)\n")
     assert snap.search("bodyword", public_only=True) == [], "fails closed: the page text is not read, so not searchable"
-    assert [h["path"] for h in snap.search("huge", public_only=True)] == ["wiki/page.md"]
+    assert snap.search("huge", public_only=True) == [], "and its heading is not trusted as a title either"
+    assert [h["path"] for h in snap.search("page", public_only=True)] == ["wiki/page.md"], "the path still finds it"
     assert [h["path"] for h in snap.search("bodyword", public_only=False)] == ["wiki/page.md"], "the owner still sees everything"
 
 
@@ -229,11 +230,16 @@ def test_a_title_that_is_a_link_is_its_visible_text_everywhere_a_title_is_shown(
     assert all("quokka" not in str(node) for node in snap.graph(public_only=True)["nodes"])
 
 
-def test_the_raw_title_fallback_of_a_huge_note_also_hides_destinations():
+def test_a_note_too_big_for_the_parser_is_titled_by_its_file_name_never_by_raw_markdown():
     from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS, parse_note
 
-    note = parse_note("# [Overview](../raw/quokka-salary.md) and [[zebra|more]]\n" + "x " * (MAX_TOKEN_PARSE_CHARS // 2))
-    assert note.h1_text is None and note.title("fallback") == "Overview and more"
+    filler = "word " * (MAX_TOKEN_PARSE_CHARS // 5 + 10)
+    for heading in (
+        "[a [b] c](../raw/secret-plan.md)", "[x\\]y](../raw/secret-plan.md)", "[[secret-plan|the plan]] and [m](../raw/z.md)",
+        "[see](raw/Plans_(2027)_secret.md)",
+    ):
+        note = parse_note(f"# {heading}\n{filler}")
+        assert note.h1_text is None and note.title("page") == "page", heading
 
 
 @pytest.mark.parametrize(
@@ -452,20 +458,6 @@ def test_a_comment_after_something_that_looks_like_a_fence_is_still_stripped_fro
     assert "comment-looking" in kept.body and "comment-looking" in kept.public_text, "inside a real code block it is just text"
 
 
-def test_the_title_of_a_note_too_big_for_the_parser_never_shows_a_destination():
-    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS, parse_note
-
-    filler = "word " * (MAX_TOKEN_PARSE_CHARS // 5 + 10)
-    for heading, shown in (
-        ("[a [b] c](../raw/secret-plan.md)", "a b c"),
-        ("[x\\]y](../raw/secret-plan.md)", "xy"),
-        ("[[secret-plan|the plan]] and [m](../raw/z.md)", "the plan and m"),
-    ):
-        title = parse_note(f"# {heading}\n{filler}").title("fallback")
-        assert "raw" not in title and "secret" not in title, (heading, title)
-        assert title == shown, (heading, title)
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -585,3 +577,86 @@ def test_a_tag_written_in_a_wikilink_label_is_still_a_tag_and_a_private_one_hide
     rules = PublishRules(default_policy="opt_out", public_tags=(), private_tags=("private",))
     assert not evaluate("a.md", parse_note("# T\n[[x|#private]] and text\n"), rules).public
     assert not evaluate("a.md", parse_note("# T\n#priv[[x|ate]] and text\n"), rules).public, "the joined reading still hides it"
+
+
+# --- the 0.1.0 release review (Codex) ---------------------------------------------------------------------------------------------------
+PUBLIC_BUT_PRIVATE_MARKER_HIDDEN_IN_MARKUP = [
+    "#public\n![#private](missing.png)\n",         # the alt of an image
+    "#public\n![[Other|#private]]\n",              # the label of a block embed
+    "#public\n![x](a.png \"#private\")\n",          # the title of an image
+    "#public\n[[Other #private|x]]\n",             # a hidden tag-shaped part of a wikilink target
+]
+
+
+@pytest.mark.parametrize("text", PUBLIC_BUT_PRIVATE_MARKER_HIDDEN_IN_MARKUP)
+def test_a_private_marker_hidden_in_markup_still_hides_a_note_that_says_public(text):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    rules = PublishRules(default_policy="opt_in", public_tags=("public",), private_tags=("private",))
+    assert not evaluate("a.md", parse_note(text), rules).public, text
+
+
+def test_without_the_parser_nothing_in_the_body_can_publish_a_note_or_an_attachment(tmp_path):
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS, parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    filler = "x " * (MAX_TOKEN_PARSE_CHARS // 2 + 5)
+    rules = PublishRules(default_policy="opt_in", public_tags=("public",), private_tags=("private",))
+    assert not evaluate("a.md", parse_note("# T\n\n    add #public to it\n\n" + filler), rules).public
+    assert not evaluate("a.md", parse_note("# T\n#public\n" + filler), rules).public, "even a real body tag cannot publish without the parser"
+    assert evaluate("a.md", parse_note("---\ntags: [public]\n---\n# T\n" + filler), rules).public, "front matter still can"
+    assert not evaluate("a.md", parse_note("---\ntags: [public]\n---\n# T\n#private\n" + filler), rules).public, "and a private tag still hides"
+    (tmp_path / "wiki").mkdir()
+    (tmp_path / "wiki" / "p.md").write_text("# P\n\n    ![sample](secret.png)\n\n![[hidden.png]]\n\n" + filler, encoding="utf-8")
+    for name in ("secret.png", "hidden.png"):
+        (tmp_path / "wiki" / name).write_bytes(b"x")
+    snap = VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+    assert snap.public_assets() == frozenset(), "an embed read by regex never publishes a file"
+
+
+def test_an_embed_inside_a_code_sample_never_publishes_an_attachment_even_in_a_normal_note(tmp_path):
+    for rel, text in {
+        "wiki/p.md": "# P\n\nHow to embed a picture:\n\n    ![[secret.png]]\n\n- item\n\n  ```\n  ![[hidden.png]]\n  ```\n\n`![[inline.png]]`\n",
+        "wiki/secret.png": "x", "wiki/hidden.png": "x", "wiki/inline.png": "x", "wiki/real.png": "x",
+        "wiki/q.md": "# Q\n\n![[real.png]]\n",
+    }.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+    snap = VaultIndex.build(tmp_path, LLM_WIKI.default_rules()).snapshot()
+    assert snap.public_assets() == frozenset({"wiki/real.png"})
+    assert [(link.target, link.embed) for link in snap.get("wiki/p.md").parsed.links] == []
+
+
+@pytest.mark.parametrize("tag", ["2026", "a/b/c/d/e/f/g/h/i", "0", "123/456"])
+def test_a_configured_tag_the_body_parser_cannot_find_is_refused(tag):
+    from obsidian_share.admin.forms import FormError, parse_tags
+
+    with pytest.raises(FormError):
+        parse_tags(tag, "비공개 태그")
+
+
+@pytest.mark.parametrize("tag", ["private", "비공개", "team/internal", "v2026", "a1"])
+def test_a_configured_tag_the_body_parser_finds_is_accepted_and_really_hides_a_note(tag):
+    from obsidian_share.admin.forms import parse_tags
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    assert parse_tags(tag, "x") == [tag]
+    rules = PublishRules(default_policy="opt_out", private_tags=(tag,))
+    assert not evaluate("a.md", parse_note(f"# T\nbody #{tag}\n"), rules).public
+
+
+def test_every_tag_the_form_accepts_round_trips_through_the_body_parser():
+    """The property behind the two tests above, tried on many shapes."""
+    from obsidian_share.admin.forms import FormError, parse_tags
+    from obsidian_share.vault.parser import parse_note
+
+    samples = ["a", "A1", "1a", "12", "x/y", "x/1", "1/x", "a-b", "a_b", "-a", "a-", "_", "é", "日本語", "a/" * 12 + "z", "z" * 200, "9" * 20 + "a"]
+    for tag in samples:
+        try:
+            accepted = parse_tags(tag, "x")
+        except FormError:
+            continue
+        assert tag in parse_note(f"# T\nbody #{tag}\n").tags or tag in {t for t in parse_note(f"# T\nbody #{tag}\n").tags}, tag
+        assert accepted == [tag]

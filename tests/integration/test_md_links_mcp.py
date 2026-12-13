@@ -129,14 +129,18 @@ def test_a_link_form_the_rewriter_cannot_edit_is_reported_not_silently_broken(tm
 
 
 @contextlib.contextmanager
-def moved(root, seed, src, dst, *, dirty: dict[str, str] | None = None):
+def moved_with(root, seed, src, dst, *, dirty: dict[str, str] | None = None, **arguments):
     root.mkdir(parents=True, exist_ok=True)
     harness = Harness(root, seed=seed)
     with harness.client:
         t = harness.token(scopes=("read", "write"))
         for rel, text in (dirty or {}).items():
             (harness.work / rel).write_text(text, encoding="utf-8")  # uncommitted work
-        yield harness, t, harness.ok(t, "obsidian_move_note", src=src, dst=dst, confirm_public=True)
+        yield harness, t, harness.ok(t, "obsidian_move_note", src=src, dst=dst, confirm_public=True, **arguments)
+
+
+def moved(root, seed, src, dst, *, dirty: dict[str, str] | None = None):
+    return moved_with(root, seed, src, dst, dirty=dirty)
 
 
 def test_the_moved_notes_own_links_are_checked_too(tmp_path):
@@ -271,3 +275,24 @@ def test_a_backlinker_whose_other_wikilink_is_hijacked_by_the_move_is_reported(t
     with moved(tmp_path, seed, "Old.md", "Topic.md") as (harness, t, out):
         assert out["links_updated"] == ["x.md"] and out["links_not_updated"] == ["x.md"]
         assert "[[Topic]] and [[Topic]]" in harness.ok(t, "obsidian_read_note", path="x.md")["content"]
+
+
+MOVED_NOTE = (
+    "---\ntitle: about [[Old]]\n---\nsee [[Old]] here\n\n    [[Old]] in a code sample\n\n%% [[Old]] in a comment %%\n\n[a](other.md)\n"
+)
+
+
+def test_moving_a_note_without_update_links_leaves_its_text_untouched_except_its_path_links(tmp_path):
+    seed = {"a/Old.md": MOVED_NOTE, "a/other.md": "# Other\n"}
+    with moved_with(tmp_path, seed, "a/Old.md", "b/New.md", update_links=False) as (harness, t, out):
+        content = harness.ok(t, "obsidian_read_note", path="b/New.md")["content"]
+        assert content == MOVED_NOTE.replace("(other.md)", "(../a/other.md)"), "wikilinks, YAML, code and comments are byte-identical"
+        assert "links_updated" in out
+
+
+def test_moving_a_note_with_update_links_rewrites_only_what_the_page_shows(tmp_path):
+    seed = {"a/Old.md": MOVED_NOTE, "a/other.md": "# Other\n"}
+    with moved_with(tmp_path, seed, "a/Old.md", "b/New.md", update_links=True) as (harness, t, _out):
+        content = harness.ok(t, "obsidian_read_note", path="b/New.md")["content"]
+        assert content == MOVED_NOTE.replace("(other.md)", "(../a/other.md)").replace("see [[Old]] here", "see [[New]] here")
+        assert "title: about [[Old]]" in content and "[[Old]] in a code sample" in content and "[[Old]] in a comment" in content

@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 from obsidian_share.vault.index import MAX_NOTE_BYTES
 from obsidian_share.vault.links import MD_LINK, REF_DEF, candidates, parse_target, relative_href
-from obsidian_share.vault.parser import heading_title, markdown_hrefs
+from obsidian_share.vault.parser import heading_title, markdown_hrefs, markdown_wikilinks
 from obsidian_share.vault.paths import PathError, resolve_in_vault
 from obsidian_share.vault.walk import read_regular_file
 
@@ -240,9 +240,6 @@ def rewrite_markdown_links(
     """
     if "](" not in text and "]:" not in text:
         return text
-    before = markdown_hrefs(text)
-    if before is None:
-        return text
     moving = new_path != old_path  # the note's OWN links: a PDF or an archive it links to must follow it too
     edits: list[_Edit] = []
 
@@ -272,6 +269,9 @@ def rewrite_markdown_links(
         retarget(match.start(1), match.end(1), only_notes=False, definition=True)
     if not edits:
         return text
+    before = markdown_hrefs(text)
+    if before is None:
+        return text  # too big to verify against the renderer's reading: move_note reports its links instead of guessing
 
     def after_move(path: str) -> str | None:
         """``exists`` as the vault will look once the moved files are at their new places."""
@@ -300,15 +300,20 @@ def rewrite_markdown_links(
                 return None
         return changed or None
 
+    return _apply(text, _settle(text, edits, proven))
+
+
+def _settle(text: str, edits: list[_Edit], proven: Callable[[str], list[int] | None]) -> list[_Edit]:
+    """The edits that are proven. A group of inline edits is accepted with ONE extra parse when it changed exactly
+    as many links as it has edits; otherwise it is halved, so a handful of bad edits (code that looks like a link,
+    a reference definition) costs about 2 log(n) parses, not n. Past the budget the rest is left unedited (and
+    ``move_note`` reports whatever it could not fix)."""
     budget = MAX_VERIFICATION_PARSES
 
-    def settle(group: list[_Edit]) -> list[_Edit]:
-        """The edits of ``group`` that are proven. A group of inline edits is accepted with ONE extra parse when
-        it changed exactly as many links as it has edits; otherwise it is halved, so a handful of bad edits
-        (code that looks like a link, a reference definition) costs about 2 log(n) parses, not n."""
+    def go(group: list[_Edit]) -> list[_Edit]:
         nonlocal budget
         if not group or budget <= 0:
-            return []  # out of budget: left unedited, and move_note reports whatever it could not fix
+            return []
         budget -= 1
         changed = proven(_apply(text, group))
         if changed is not None and not any(e.definition for e in group) and len(changed) == len(group):
@@ -316,9 +321,9 @@ def rewrite_markdown_links(
         if len(group) == 1:
             return group if changed is not None else []
         middle = len(group) // 2
-        return settle(group[:middle]) + settle(group[middle:])
+        return go(group[:middle]) + go(group[middle:])
 
-    return _apply(text, settle(edits))
+    return go(list(edits))
 
 
 # ---- links ----------------------------------------------------------------------------------------
@@ -334,15 +339,30 @@ def rewrite_wikilinks(
     new_target: Callable[[str], str],
 ) -> str:
     """Point every wikilink that resolves to ``source`` at its new name (alias/heading/embed kept).
-    Fenced code and inline code are left alone."""
 
-    def fix(match: re.Match[str]) -> str:
+    Candidates are found by position with a regular expression; each edit is PROVEN with the renderer's parser: it
+    is kept only if the note's wikilink list changes exactly there and the changed wikilink pointed at ``source``.
+    Code, comments, front matter, anything the page does not show as a wikilink is never touched, byte for byte."""
+    edits: list[_Edit] = []
+    for match in _WIKILINK.finditer(text):
         raw, escape = match.group(2).strip(), ""
         if raw.endswith("\\") and "|" in match.group(3):  # a table cell writes the pipe as \\|
             raw, escape = raw[:-1].rstrip(), "\\"
-        if resolves(raw) != source:
-            return match.group(0)
-        return f"{match.group(1)}{new_target(raw)}{escape}{match.group(3)}]]"
+        if resolves(raw) == source:
+            edits.append(_Edit(match.start(), match.end(), f"{match.group(1)}{new_target(raw)}{escape}{match.group(3)}]]", False))
+    if not edits:
+        return text  # nothing points at the moved note: no reason to parse the note at all
+    before = markdown_wikilinks(text)
+    if before is None:
+        return text  # too big to verify: left alone (move_note reports it)
 
-    parts = _CODE.split(text)
-    return "".join(part if index % 2 else _WIKILINK.sub(fix, part) for index, part in enumerate(parts))
+    def proven(patched: str) -> list[int] | None:
+        after = markdown_wikilinks(patched)
+        if after is None or len(after) != len(before):
+            return None
+        changed = [i for i, (a, b) in enumerate(zip(after, before, strict=True)) if a != b]
+        if not changed or any(resolves(before[i][0].rstrip("\\").strip() if before[i][2] is not None else before[i][0]) != source for i in changed):
+            return None
+        return changed
+
+    return _apply(text, _settle(text, edits, proven))

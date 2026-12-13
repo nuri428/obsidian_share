@@ -118,3 +118,38 @@ def test_a_vault_with_another_folder_shows_that_folders_index(con):
     make_wiki(con, files, wiki_dir="지식/위키")
     page = con.client().get("/").text
     assert "CUSTOM FOLDER INTRO" in page and "DEFAULT FOLDER INTRO" not in page
+
+
+# --- anonymous endpoints after the 0.1.0 review: nothing below may be reachable ----------------------------------------------------------
+@pytest.mark.parametrize(
+    "name,body",
+    [
+        ("alt", "#public\n![#private](missing.png)\n\nALTSECRET\n"),
+        ("embed", "#public\n![[Other|#private]]\n\nEMBEDSECRET\n"),
+        ("code-sample", "---\ntags: []\n---\n# Doc\n\nALTCODE\n\n    add #private to it\n"),
+    ],
+)
+def test_pages_with_a_private_marker_hidden_in_markup_are_absent_from_every_anonymous_surface(con, name, body):
+    files = {"wiki/index.md": "# Welcome\nhello\n", f"wiki/{name}.md": body, "wiki/open.md": "# Open\nOPENWORD\n"}
+    make_wiki(con, files)
+    anon = con.client()
+    word = {"alt": "ALTSECRET", "embed": "EMBEDSECRET", "code-sample": "ALTCODE"}[name]
+    assert anon.get(f"/n/wiki/{name}").status_code == 404
+    assert word not in anon.get("/").text and word not in anon.get(f"/api/search?q={word}").text
+    assert f"wiki/{name}" not in anon.get("/api/graph").text
+    assert "OPENWORD" in anon.get("/api/search?q=OPENWORD").text, "the public page is still there"
+
+
+def test_a_big_note_cannot_publish_a_file_or_itself_through_its_body(con, tmp_path):
+    from obsidian_share.vault.parser import MAX_TOKEN_PARSE_CHARS
+
+    filler = "x " * (MAX_TOKEN_PARSE_CHARS // 2 + 5)
+    files = {
+        "wiki/index.md": "# Welcome\n",
+        "wiki/big.md": f"# Big\nBIGWORD\n\n    ![sample](secret.png)\n\n{filler}\n",
+        "wiki/secret.png": "x",
+    }
+    make_wiki(con, files)
+    anon = con.client()
+    assert anon.get("/assets/wiki/secret.png").status_code == 404
+    assert "BIGWORD" not in anon.get("/api/search?q=BIGWORD").text
