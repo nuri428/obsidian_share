@@ -252,8 +252,10 @@ class VaultAdmin:
             credential_host=_host_of(git_url) if credential else (None if new_credential is None else old.credential_host),
             bind_credential=bool(credential) and not git_url,
         )
-        source_changed = (new.local_path, new.git_url, new.branch, new.credential_db_value) != (
-            old.local_path, old.git_url, old.branch, old.credential_db_value
+        # A token typed just now for a vault without an address still has to be bound to the folder's remote, which only a
+        # rebuild can read: so typing the SAME token again (how an unbound one gets its host back) rebuilds too.
+        source_changed = new.bind_credential or (new.local_path, new.git_url, new.branch, new.credential_db_value, new.credential_host) != (
+            old.local_path, old.git_url, old.branch, old.credential_db_value, old.credential_host
         )
         if new.git_url and (new.git_url != old.git_url or new.branch != old.branch):
             ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch)

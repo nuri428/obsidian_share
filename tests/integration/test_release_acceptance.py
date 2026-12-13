@@ -422,3 +422,24 @@ def test_a_token_typed_later_for_a_vault_without_an_address_is_bound_to_the_fold
     asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=Path(con.rows()[0].local_path), credential="typed-later", clear_credential=False, actor="t", ip="127.0.0.1"))
     assert _stored_of(con) == ("old.example", "typed-later")
     assert con.registry.get("main").config.credential_host == "old.example"
+
+
+def test_typing_the_same_token_again_gives_an_unbound_one_its_host_back(tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    con = Console(tmp_path)
+    runner = make_runner(tmp_path)
+    folder = con.make_vault_dir("main")
+    runner.run(folder, "init", "-q")
+    runner.run(folder, "add", "-A")
+    runner.run(folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init", "--no-verify")
+    runner.run(folder, "remote", "add", "origin", "https://old.example/x.git")
+    assert con.create("main", path=folder).status_code == 303
+    with con.state.sessions() as session:  # as an earlier version stored it: no host marker
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.credential_enc = con.state.box.encrypt("the-same-token")
+        session.commit()
+    admin = VaultAdmin(con.state)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None: (True, "ok"))
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=Path(con.rows()[0].local_path), credential="the-same-token", clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert _stored_of(con) == ("old.example", "the-same-token"), "the value did not change, the binding did"
