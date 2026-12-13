@@ -52,6 +52,7 @@ class TokenView:
 class TokenInfo:
     token_id: str
     name: str
+    prefix: str
     owner_id: str
     owner: str
     scopes: frozenset[str]
@@ -107,6 +108,8 @@ class TokenService:
             owner = session.get(User, owner_id)
             if owner is None:
                 raise TokenError("사용자를 찾을 수 없습니다")
+            if "write" in wanted_scopes and owner.role != "admin":
+                raise TokenError("쓰기(write) 토큰은 관리자만 발급할 수 있습니다. operator는 read 토큰만 만들 수 있습니다")
             vaults = list(session.scalars(select(Vault).where(Vault.slug.in_(slugs))))
             if len(vaults) != len(slugs):
                 raise TokenError("존재하지 않는 볼트가 포함되어 있습니다")
@@ -170,6 +173,6 @@ class TokenService:
                 row.last_used_at = now
                 session.commit()
             return TokenInfo(
-                token_id=row.id, name=row.name, owner_id=row.user_id, owner=row.user.username,
+                token_id=row.id, name=row.name, prefix=row.prefix, owner_id=row.user_id, owner=row.user.username,
                 scopes=frozenset(row.scopes), vault_slugs=reachable,
             )

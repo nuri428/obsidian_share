@@ -1,0 +1,235 @@
+"""The MCP server: tool definitions, error mapping and the mount into the FastAPI app.
+
+Transport: Streamable HTTP, stateless + JSON responses, so every request is authenticated on its own
+(no session that could outlive a revoked token). Host/Origin headers are validated against BASE_URL
+(DNS-rebinding defence) and no CORS headers are sent. Bodies are capped just above the note limit.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_access_token
+from pydantic import Field
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from obsidian_share.admin.audit import AuditService
+from obsidian_share.admin.state import AdminState
+from obsidian_share.admin.tokens import TokenInfo, TokenService
+from obsidian_share.mcp.auth import TokenAuth, token_info_from
+from obsidian_share.mcp.notes import NoteWriteError
+from obsidian_share.mcp.service import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, McpError, NoteService
+from obsidian_share.sync.gitcmd import GitError
+from obsidian_share.sync.repo import RepoStateError
+from obsidian_share.sync.worker import SyncBusyError
+from obsidian_share.vault.index import MAX_NOTE_BYTES
+from obsidian_share.vault.paths import PathError
+from obsidian_share.vault.registry import VaultRegistry
+from obsidian_share.vault.runtime import ReadOnlyVaultError
+
+log = logging.getLogger(__name__)
+MCP_PATH = "/mcp"
+MAX_MCP_BODY = MAX_NOTE_BYTES * 2 + 64 * 1024  # a note, JSON-escaped, plus envelope
+
+INSTRUCTIONS = """\
+Read, search and edit an Obsidian vault that is kept in git. You see the WHOLE vault, public and
+private notes alike; every note reports its `visibility` (what the anonymous website shows).
+Workflow: search_notes/list_notes -> read_note (gives `sha`) -> update_note(expected_sha=sha).
+Prefer append_to_note for additions. Paths are vault-relative and end in .md. Wikilinks use
+[[Note Name]]. Every write becomes a git commit. Making a private note public needs
+confirm_public=true; do that only when the user asked to publish.
+"""
+
+Vault = Annotated[str | None, Field(description="Vault slug. Optional when the token can use only one vault or the default vault.")]
+Path_ = Annotated[str, Field(description="Vault-relative note path ending in .md, e.g. 'projects/Plan.md'.", min_length=1, max_length=400)]
+Confirm = Annotated[bool, Field(description="Set true ONLY if the user asked to publish: it allows this change to make a private note public on the open website.")]
+Visibility = Annotated[str, Field(description="Filter: 'all' (default), 'public' or 'private'.")]
+
+READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+
+
+def _caller() -> TokenInfo:
+    access = get_access_token()
+    if access is None:
+        raise ToolError("Authentication required.")
+    return token_info_from(access)
+
+
+async def _guard[T](call: Awaitable[T]) -> T:
+    """Turn every expected failure into a ToolError the agent can act on; mask the rest."""
+    try:
+        return await call
+    except ToolError:
+        raise
+    except (McpError, NoteWriteError) as exc:
+        raise ToolError(str(exc)) from None
+    except PathError as exc:
+        raise ToolError(f"Invalid path: {exc}") from None
+    except ReadOnlyVaultError as exc:
+        raise ToolError(f"This vault cannot be modified right now: {exc}") from None
+    except SyncBusyError:
+        raise ToolError("The vault is busy synchronising with git. Wait a few seconds and retry.") from None
+    except RepoStateError as exc:
+        raise ToolError(f"The git repository is not in a state that allows writing: {exc}") from None
+    except GitError as exc:
+        raise ToolError(f"The change could not be committed: {exc.public_message}. Nothing was changed.") from None
+    except Exception:
+        log.exception("unexpected MCP tool failure")
+        raise ToolError("Internal error. Nothing was changed; try again or ask an administrator to check the server log.") from None
+
+
+async def _now(value: Callable[[], Any]) -> Any:
+    return value()
+
+
+def build_mcp(tokens: TokenService, registry: VaultRegistry, audit: AuditService) -> FastMCP:
+    service = NoteService(registry, audit)
+    mcp = FastMCP("obsidian", instructions=INSTRUCTIONS, auth=TokenAuth(tokens), mask_error_details=True)
+
+    @mcp.tool(name="list_vaults", annotations=READ)
+    async def list_vaults() -> dict[str, Any]:
+        """List the vaults this token can use, with note counts and whether each is writable."""
+        return await _guard(_now(lambda: service.list_vaults(_caller())))
+
+    @mcp.tool(name="list_notes", annotations=READ)
+    async def list_notes(
+        vault: Vault = None,
+        folder: Annotated[str | None, Field(description="Only notes under this folder, e.g. 'projects'.")] = None,
+        tag: Annotated[str | None, Field(description="Only notes with this tag (with or without #).")] = None,
+        visibility: Visibility = "all",
+        limit: Annotated[int, Field(ge=1, le=MAX_LIST_LIMIT)] = DEFAULT_LIST_LIMIT,
+        cursor: Annotated[str | None, Field(description="next_cursor from the previous call.")] = None,
+    ) -> dict[str, Any]:
+        """List notes (path, title, tags, visibility), sorted by path. Paginated: pass next_cursor to continue."""
+        return await _guard(_now(lambda: service.list_notes(_caller(), vault, folder, tag, visibility, limit, cursor)))
+
+    @mcp.tool(name="read_note", annotations=READ)
+    async def read_note(path: Path_, vault: Vault = None) -> dict[str, Any]:
+        """Read a note: full Markdown, frontmatter, tags, sha (needed to update), visibility, outgoing links and backlinks."""
+        return await _guard(_now(lambda: service.read_note(_caller(), vault, path)))
+
+    @mcp.tool(name="search_notes", annotations=READ)
+    async def search_notes(
+        query: Annotated[str, Field(description="Text to find in titles, paths, tags and bodies.", min_length=1, max_length=200)],
+        vault: Vault = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_LIST_LIMIT)] = 20,
+        tag: Annotated[str | None, Field(description="Only notes with this tag.")] = None,
+        folder: Annotated[str | None, Field(description="Only notes under this folder.")] = None,
+        visibility: Visibility = "all",
+    ) -> dict[str, Any]:
+        """Search ALL notes (public and private). Returns path, title, score, a snippet and whether the note is public."""
+        return await _guard(_now(lambda: service.search_notes(_caller(), vault, query, limit, tag, folder, visibility)))
+
+    @mcp.tool(name="get_links", annotations=READ)
+    async def get_links(
+        path: Path_, vault: Vault = None,
+        depth: Annotated[int, Field(ge=1, le=3, description="How many link hops around the note (1-3).")] = 1,
+    ) -> dict[str, Any]:
+        """The local link graph around a note (nodes and edges), including private notes."""
+        return await _guard(_now(lambda: service.get_links(_caller(), vault, path, depth)))
+
+    @mcp.tool(name="vault_status", annotations=READ)
+    async def vault_status(vault: Vault = None) -> dict[str, Any]:
+        """Sync state of a vault: writable?, last sync, last error, commits not yet pushed."""
+        return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
+
+    @mcp.tool(name="create_note", annotations=WRITE)
+    async def create_note(
+        path: Path_,
+        content: Annotated[str, Field(description="Full Markdown, optionally starting with YAML frontmatter.")],
+        vault: Vault = None, confirm_public: Confirm = False,
+    ) -> dict[str, Any]:
+        """Create a new note and commit it. Fails if the note already exists (use update_note or append_to_note)."""
+        return await _guard(service.create_note(_caller(), vault, path, content, confirm_public))
+
+    @mcp.tool(name="update_note", annotations=WRITE)
+    async def update_note(
+        path: Path_,
+        content: Annotated[str, Field(description="The complete new Markdown for the note (replaces the old content).")],
+        expected_sha: Annotated[str, Field(description="The `sha` returned by read_note. The update is refused if the note changed since.")],
+        vault: Vault = None, confirm_public: Confirm = False,
+    ) -> dict[str, Any]:
+        """Replace a note's content (optimistic concurrency via expected_sha) and commit it."""
+        return await _guard(service.update_note(_caller(), vault, path, content, expected_sha, confirm_public))
+
+    @mcp.tool(name="append_to_note", annotations=WRITE)
+    async def append_to_note(
+        path: Path_,
+        text: Annotated[str, Field(description="Markdown to append.")],
+        vault: Vault = None,
+        heading: Annotated[str | None, Field(description="Append at the end of this section (heading text) instead of the end of the note.")] = None,
+        expected_sha: Annotated[str | None, Field(description="Optional: refuse if the note changed since this sha.")] = None,
+        confirm_public: Confirm = False,
+    ) -> dict[str, Any]:
+        """Append text to a note (at the end, or under a heading) and commit. Safe against concurrent edits."""
+        return await _guard(service.append_to_note(_caller(), vault, path, text, heading, expected_sha, confirm_public))
+
+    @mcp.tool(name="set_visibility", annotations=WRITE)
+    async def set_visibility(
+        path: Path_,
+        public: Annotated[bool, Field(description="true: publish on the open website; false: hide it.")],
+        vault: Vault = None, confirm_public: Confirm = False,
+    ) -> dict[str, Any]:
+        """Set the note's publish flag in its frontmatter. Publishing requires confirm_public=true. The result says
+        whether the note is actually public (a private tag or rule can still win)."""
+        return await _guard(service.set_visibility(_caller(), vault, path, public, confirm_public))
+
+    @mcp.tool(name="move_note", annotations=WRITE)
+    async def move_note(
+        src: Path_, dst: Path_, vault: Vault = None,
+        update_links: Annotated[bool, Field(description="Rewrite [[wikilinks]] in other notes that point to this note.")] = True,
+        confirm_public: Confirm = False,
+    ) -> dict[str, Any]:
+        """Rename/move a note and (by default) fix the wikilinks pointing at it, as ONE commit."""
+        return await _guard(service.move_note(_caller(), vault, src, dst, update_links, confirm_public))
+
+    @mcp.tool(name="delete_note", annotations=DESTRUCTIVE)
+    async def delete_note(
+        path: Path_, vault: Vault = None,
+        expected_sha: Annotated[str | None, Field(description="Optional: refuse if the note changed since this sha.")] = None,
+    ) -> dict[str, Any]:
+        """Delete a note and commit the deletion (recoverable from git history)."""
+        return await _guard(service.delete_note(_caller(), vault, path, expected_sha))
+
+    return mcp
+
+
+class _McpGate:
+    """Route /mcp (and /mcp/) straight to the MCP app, ahead of the website's routing."""
+
+    def __init__(self, app: ASGIApp, mcp_app: ASGIApp) -> None:
+        self.app, self.mcp_app = app, mcp_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] in (MCP_PATH, MCP_PATH + "/"):
+            await self.mcp_app({**scope, "path": MCP_PATH, "raw_path": MCP_PATH.encode()}, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry) -> None:
+    mcp = build_mcp(state.tokens, registry, state.audit)
+    base = urlsplit(state.settings.base_url)
+    mcp_app = mcp.http_app(
+        path=MCP_PATH, json_response=True, stateless_http=True, host_origin_protection=True,
+        allowed_hosts=[base.netloc], allowed_origins=[f"{base.scheme}://{base.netloc}"],
+        max_request_body_size=MAX_MCP_BODY,
+    )
+    inner = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        async with inner(application), mcp_app.lifespan(mcp_app):
+            yield
+
+    app.router.lifespan_context = lifespan
+    app.add_middleware(_McpGate, mcp_app=mcp_app)

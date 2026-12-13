@@ -178,19 +178,26 @@ class SyncWorker:
         *,
         author: Identity | None = None,
         write: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
         timeout: float = DEFAULT_COMMIT_TIMEOUT,
     ) -> str | None:
         """Run ``write`` (the caller's disk changes) and commit exactly ``paths``, then index
         them, all under the operation lock and the index lock in the correct order.
 
         Raises ``SyncBusyError`` instead of waiting indefinitely. If ``write`` succeeded but the
-        commit is refused (bad repo state, mass-deletion guard) the files stay written and the
-        caller decides what to do with them.
+        commit is refused (bad repo state, mass-deletion guard) the files stay written unless the
+        caller passed ``rollback``: it then runs, still under the locks, so a refused commit leaves
+        no half-applied edit behind.
         """
         with self._write_locks(timeout):
-            if write is not None:
-                write()
-            sha = self.repo.commit_paths(paths, message, author=author)
+            try:
+                if write is not None:
+                    write()
+                sha = self.repo.commit_paths(paths, message, author=author)
+            except BaseException:
+                if rollback is not None:
+                    rollback()
+                raise
             if sha is None:
                 return None
             self.index.apply(changed=paths)

@@ -41,7 +41,8 @@ def build_token_router(state: AdminState, templates: Jinja2Templates) -> APIRout
     ) -> Response:
         return render(
             templates, state, request, "admin/tokens.html", session=session, status_code=status,
-            tokens=visible(session), vault_slugs=tokens.vault_slugs(), scopes=VALID_SCOPES,
+            tokens=visible(session), vault_slugs=tokens.vault_slugs(),
+            scopes=VALID_SCOPES if session.role == "admin" else ("read",),
             errors=errors or [], created=created, mcp_url=f"{state.settings.base_url}/mcp",
             v=values or {"expires_in_days": DEFAULT_EXPIRY_DAYS, "scopes": ["read"], "vaults": []},
             max_days=MAX_EXPIRY_DAYS,

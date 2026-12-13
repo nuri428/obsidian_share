@@ -15,6 +15,7 @@ from obsidian_share.core.config import AppSettings
 from obsidian_share.db.mapping import row_to_config
 from obsidian_share.db.migrate import upgrade
 from obsidian_share.db.models import Vault
+from obsidian_share.mcp.server import mount_mcp
 from obsidian_share.sync.credentials import DEFAULT_SECRETS_DIR
 from obsidian_share.sync.gitcmd import GitRunner
 from obsidian_share.vault.registry import VaultRegistry
@@ -93,4 +94,6 @@ def create_production_app(
     bootstrap_from_environment(state)
     load_vaults(state)
     provider = RegistrySiteProvider(registry, state.site, multi_vault=state.site_store.multi_vault)
-    return create_app(provider, lifespan_hooks=registry, admin=state)
+    app = create_app(provider, lifespan_hooks=registry, admin=state)
+    mount_mcp(app, state, registry)
+    return app

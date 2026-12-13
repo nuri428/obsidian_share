@@ -230,3 +230,13 @@ def test_two_users_never_share_token_material(tokens, world):
     a, _ = create(tokens, admin)
     b, _ = create(tokens, ops)
     assert a != b and tokens.verify(a).owner == "root" and tokens.verify(b).owner == "ops"
+
+
+def test_only_administrators_can_issue_write_tokens(tokens, world):
+    _, admin, ops = world
+    with pytest.raises(TokenError, match="관리자"):
+        create(tokens, ops, scopes=["read", "write"])
+    with pytest.raises(TokenError, match="관리자"):
+        create(tokens, ops, scopes=["write"])
+    create(tokens, ops, scopes=["read"])
+    create(tokens, admin, name="admin write", scopes=["read", "write"])

@@ -77,6 +77,7 @@ class VaultRuntime:
         *,
         author: Identity | None = None,
         write: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
     ) -> str | None:
         """Commit note paths and index them, then schedule a debounced push.
 
@@ -92,7 +93,7 @@ class VaultRuntime:
         if self.worker is None:
             raise ReadOnlyVaultError(self.read_only_reason or "이 볼트는 읽기 전용입니다")
         rels = [ensure_note_path(p) for p in paths]
-        sha = self.worker.commit(rels, message, author=author, write=write)
+        sha = self.worker.commit(rels, message, author=author, write=write, rollback=rollback)
         if sha is not None and self.loop is not None:
             self.loop.notify_commit()
         return sha
@@ -104,9 +105,10 @@ class VaultRuntime:
         *,
         author: Identity | None = None,
         write: Callable[[], None] | None = None,
+        rollback: Callable[[], None] | None = None,
     ) -> str | None:
         """``commit`` on the sync executor, so a slow network push can never block the event loop."""
-        call = partial(self.commit, paths, message, author=author, write=write)
+        call = partial(self.commit, paths, message, author=author, write=write, rollback=rollback)
         return await asyncio.get_running_loop().run_in_executor(self._executor, call)
 
     def set_rules(self, rules: PublishRules) -> None:

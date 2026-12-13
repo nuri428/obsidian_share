@@ -299,3 +299,15 @@ def test_logging_out_other_sessions_keeps_the_current_one(con):
     assert con.admin.get("/admin/").status_code == 200
     assert other.get("/admin/").status_code == 303
     assert "auth.logout_others" in audit_actions(con)
+
+
+def test_operators_are_offered_and_accepted_read_scope_only(con):
+    con.create("main")
+    ops = con.operator()
+    page = ops.get("/admin/tokens").text
+    assert 'value="read"' in page and 'value="write"' not in page
+    assert 'value="write"' in con.admin.get("/admin/tokens").text
+    res = con.post(ops, "/admin/tokens", {"name": "t", "scopes": "write", "vaults": "main", "expires_in_days": "30"})
+    assert res.status_code == 400 and "관리자" in res.text
+    with con.state.sessions() as s:
+        assert s.scalar(select(ApiToken)) is None

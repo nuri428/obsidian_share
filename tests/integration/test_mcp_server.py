@@ -1,0 +1,460 @@
+"""The MCP endpoint end to end: real HTTP, real tokens, a real git-backed vault (stage 6)."""
+
+import re
+import threading
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from obsidian_share.db.models import AuditLog, User
+from tests.integration.gitfixtures import IDENT, clone, make_origin, make_runner
+from tests.integration.test_admin_vaults import ORIGIN, Console
+
+SEED = {
+    "홈.md": "---\npublish: true\n---\n# 홈\n공개 노트 입니다. [[Target]] 와 [[secret]] 링크\n",
+    "secret.md": "---\ntags: [private]\n---\n# 비밀\n보물지도 위치는 비밀\n",
+    "dup/Target.md": "# Target\n내용\n",
+    "Linker.md": "# Linker\nsee [[Target]] and [[Target|별칭]] and ![[Target]]\n",
+    "crlf.md": "# CRLF\r\n줄\r\n",
+}
+MOJIBAKE = re.compile(r"[ÃÂ][\x80-\xbf]|ë[\x80-\xbf´¸]|ì[\x80-\xbf]|í[\x80-\xbf¸]")
+
+
+class Harness:
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp = tmp_path
+        self.con = Console(tmp_path)
+        self.runner = make_runner(tmp_path)
+        self.origin = make_origin(tmp_path, self.runner, SEED)
+        self.work = clone(tmp_path, self.runner, self.origin, "vaults/main")
+        assert self.con.create("main", path=self.work).status_code == 303
+        self.client = TestClient(self.con.app, base_url=ORIGIN)
+        with self.con.state.sessions() as s:
+            self.root_id = s.scalar(select(User.id).where(User.username_key == "root"))
+
+    # -- tokens
+    def token(self, scopes=("read", "write"), vaults=("main",), name="agent") -> str:
+        plain, _ = self.con.state.tokens.create(self.root_id, name=name, scopes=list(scopes), vault_slugs=list(vaults), expires_in_days=30)
+        return plain
+
+    # -- protocol
+    def rpc(self, token: str | None, method: str, params=None, headers=None):
+        base = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        if token:
+            base["Authorization"] = f"Bearer {token}"
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        return self.client.post("/mcp", json=body, headers={**base, **(headers or {})})
+
+    def call(self, token: str, tool: str, **args) -> dict:
+        res = self.rpc(token, "tools/call", {"name": tool, "arguments": args})
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert "result" in body, body
+        return body["result"]
+
+    def ok(self, token: str, tool: str, **args) -> dict:
+        result = self.call(token, tool, **args)
+        assert not result.get("isError"), result
+        return result["structuredContent"]
+
+    def fail(self, token: str, tool: str, **args) -> str:
+        result = self.call(token, tool, **args)
+        assert result.get("isError"), f"expected an error, got {result}"
+        return result["content"][0]["text"]
+
+    # -- git
+    def git(self, *args: str) -> str:
+        return self.runner.run(self.work, *args).stdout.strip()
+
+    def read(self, rel: str) -> bytes:
+        return (self.work / rel).read_bytes()
+
+
+@pytest.fixture
+def h(tmp_path):
+    harness = Harness(tmp_path)
+    with harness.client:  # runs the app lifespan (vault loops and the MCP session manager)
+        yield harness
+
+
+# --- transport & authentication ----------------------------------------------------------------------
+def test_requests_without_a_valid_token_are_refused_uniformly(h):
+    plain = h.token()
+    revoked = h.token(name="old")
+    with h.con.state.sessions() as s:
+        from obsidian_share.db.models import ApiToken
+        token_id = s.scalar(select(ApiToken.id).where(ApiToken.name == "old"))
+    h.con.state.tokens.revoke(token_id, by_user_id=h.root_id, is_admin=True)
+    codes = {name: h.rpc(tok, "tools/list").status_code for name, tok in
+             {"none": None, "garbage": "osk_" + "x" * 43, "revoked": revoked, "not-osk": "Bearer abc"}.items()}
+    assert set(codes.values()) == {401}, codes
+    assert h.rpc(plain, "tools/list").status_code == 200
+
+
+def test_revoking_a_token_takes_effect_on_the_very_next_call(h):
+    plain = h.token()
+    assert h.ok(plain, "list_vaults")["vaults"]
+    with h.con.state.sessions() as s:
+        from obsidian_share.db.models import ApiToken
+        token_id = s.scalar(select(ApiToken.id))
+    h.con.state.tokens.revoke(token_id, by_user_id=h.root_id, is_admin=True)
+    assert h.rpc(plain, "tools/call", {"name": "list_vaults", "arguments": {}}).status_code == 401
+
+
+def test_deactivating_the_owner_stops_their_tokens(h):
+    plain = h.token()
+    h.con.state.users.create("other", "admin", "correct horse battery staple")
+    other = h.con.state.users.list()
+    other_id = next(u.id for u in other if u.username == "other")
+    h.con.state.users.set_active(h.root_id, False, actor_id=other_id)
+    assert h.rpc(plain, "tools/list").status_code == 401
+
+
+def test_host_and_origin_headers_are_validated(h):
+    plain = h.token()
+    assert h.rpc(plain, "tools/list", headers={"Host": "evil.example.com"}).status_code == 421
+    assert h.rpc(plain, "tools/list", headers={"Origin": "https://evil.example.com"}).status_code == 403
+    assert h.rpc(plain, "tools/list", headers={"Origin": ORIGIN}).status_code == 200
+
+
+def test_no_cors_headers_are_sent(h):
+    res = h.rpc(h.token(), "tools/list", headers={"Origin": ORIGIN})
+    assert not any(k.lower().startswith("access-control-") for k in res.headers)
+
+
+def test_oversized_bodies_are_refused(h):
+    res = h.client.post("/mcp", content=b"x" * (5 * 1024 * 1024), headers={"Authorization": f"Bearer {h.token()}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    assert res.status_code in (413, 400)
+
+
+def test_tools_are_discoverable_and_annotated(h):
+    tools = {t["name"]: t for t in h.rpc(h.token(), "tools/list").json()["result"]["tools"]}
+    assert set(tools) == {"list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status",
+                          "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note"}
+    for name in ("list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status"):
+        assert tools[name]["annotations"]["readOnlyHint"] is True, name
+    assert tools["delete_note"]["annotations"]["destructiveHint"] is True
+    assert all(t["description"] and len(t["description"]) > 20 for t in tools.values())
+
+
+# --- the user's headline requirement: MCP sees everything, the website does not -----------------------------
+def test_private_notes_are_readable_searchable_and_listed_over_mcp_but_not_on_the_website(h):
+    t = h.token(scopes=("read",))
+    note = h.ok(t, "read_note", path="secret.md")
+    assert "보물지도" in note["content"] and note["visibility"]["public"] is False and "private" in note["visibility"]["reason"].lower()
+    hits = h.ok(t, "search_notes", query="보물지도")["results"]
+    assert [x["path"] for x in hits] == ["secret.md"] and hits[0]["public"] is False
+    assert "secret.md" in [n["path"] for n in h.ok(t, "list_notes")["notes"]]
+    private = [n["path"] for n in h.ok(t, "list_notes", visibility="private")["notes"]]
+    assert "secret.md" in private and "홈.md" not in private, "opt-in: everything not published is private"
+    assert [n["path"] for n in h.ok(t, "list_notes", visibility="public")["notes"]] == ["홈.md"]
+    # the same app instance, anonymous:
+    anon = h.con.client()
+    assert anon.get("/api/search", params={"q": "보물지도"}).json()["results"] == []
+    assert "secret.md" not in str(anon.get("/api/graph").json())
+    assert anon.get("/n/secret").status_code == 404
+    # and the links from the public note to the private one are visible to MCP only
+    assert "secret.md" in h.ok(t, "read_note", path="홈.md")["outlinks"]
+    assert "홈.md" in h.ok(t, "read_note", path="secret.md")["backlinks"]
+    graph = h.ok(t, "get_links", path="홈.md", depth=1)
+    assert "secret.md" in str(graph)
+
+
+def test_korean_round_trips_without_mojibake(h):
+    t = h.token()
+    h.ok(t, "create_note", path="한글/새 노트.md", content="# 제목 ✨\n본문 — 한글 입니다\n")
+    read = h.ok(t, "read_note", path="한글/새 노트.md")
+    assert read["content"] == "# 제목 ✨\n본문 — 한글 입니다\n" and not MOJIBAKE.search(str(read))
+    assert (h.work / "한글" / "새 노트.md").read_text(encoding="utf-8") == "# 제목 ✨\n본문 — 한글 입니다\n"
+    assert h.ok(t, "search_notes", query="한글 입니다")["results"][0]["path"] == "한글/새 노트.md"
+
+
+# --- scopes and vault range ---------------------------------------------------------------------------------
+def test_a_read_token_cannot_write_and_nothing_changes(h):
+    t = h.token(scopes=("read",))
+    before = h.git("rev-parse", "HEAD")
+    for tool, args in [("create_note", {"path": "x.md", "content": "x"}), ("delete_note", {"path": "secret.md"}),
+                       ("append_to_note", {"path": "secret.md", "text": "x"}), ("set_visibility", {"path": "secret.md", "public": False})]:
+        assert "write" in h.fail(t, tool, **args), tool
+    assert h.git("rev-parse", "HEAD") == before and not (h.work / "x.md").exists()
+
+
+def test_a_write_only_token_cannot_read(h):
+    t = h.token(scopes=("write",))
+    assert "read" in h.fail(t, "read_note", path="secret.md")
+    assert "read" in h.fail(t, "list_vaults")
+
+
+def test_vaults_outside_the_token_range_look_exactly_like_missing_ones(h):
+    h.con.create("other", path=h.con.make_vault_dir("other"))
+    t = h.token(vaults=("main",))
+    outside = h.fail(t, "read_note", path="Home.md", vault="other")
+    missing = h.fail(t, "read_note", path="Home.md", vault="does-not-exist")
+    assert outside.replace("'other'", "X") == missing.replace("'does-not-exist'", "X")
+    assert [v["slug"] for v in h.ok(t, "list_vaults")["vaults"]] == ["main"]
+    both = h.token(vaults=("main", "other"), name="both")
+    assert {v["slug"] for v in h.ok(both, "list_vaults")["vaults"]} == {"main", "other"}
+    assert h.ok(both, "read_note", path="secret.md")["path"] == "secret.md", "the default vault is used when the token allows it"
+
+
+def test_a_read_only_vault_is_reported_and_refuses_writes_cleanly(h):
+    h.con.create("plain", path=h.con.make_vault_dir("plain"))
+    t = h.token(vaults=("plain",))
+    vaults = h.ok(t, "list_vaults")["vaults"]
+    assert vaults[0]["writable"] is False and vaults[0]["read_only_reason"]
+    assert "cannot be modified" in h.fail(t, "create_note", path="n.md", content="x")
+
+
+def test_disabled_vaults_disappear_from_a_tokens_view(h):
+    t = h.token()
+    assert h.ok(t, "list_vaults")["vaults"]
+    h.con.post(h.con.admin, "/admin/vaults/main/enabled", {})
+    assert h.rpc(t, "tools/call", {"name": "list_vaults", "arguments": {}}).status_code == 401, "no enabled vault left in the range"
+
+
+# --- reading ----------------------------------------------------------------------------------------------------
+def test_list_notes_paginates_and_filters(h):
+    t = h.token(scopes=("read",))
+    first = h.ok(t, "list_notes", limit=2)
+    assert len(first["notes"]) == 2 and first["next_cursor"] and first["total"] == 5
+    second = h.ok(t, "list_notes", limit=2, cursor=first["next_cursor"])
+    third = h.ok(t, "list_notes", limit=2, cursor=second["next_cursor"])
+    paths = [n["path"] for page in (first, second, third) for n in page["notes"]]
+    assert paths == sorted(paths) and len(set(paths)) == 5 and third["next_cursor"] is None
+    assert [n["path"] for n in h.ok(t, "list_notes", folder="dup")["notes"]] == ["dup/Target.md"]
+    assert [n["path"] for n in h.ok(t, "list_notes", tag="#private")["notes"]] == ["secret.md"]
+    assert "cursor" in h.fail(t, "list_notes", cursor="../../x")
+
+
+def test_read_errors_tell_the_agent_what_to_do(h):
+    t = h.token(scopes=("read",))
+    assert "list_notes or search_notes" in h.fail(t, "read_note", path="nope.md")
+    assert ".md" in h.fail(t, "read_note", path="secret")
+    for evil in ["../x.md", "/etc/passwd.md", ".git/config.md", ".obsidian/app.md", "a\nb.md"]:
+        assert "Invalid" in h.fail(t, "read_note", path=evil), evil
+
+
+def test_status_reports_sync_state(h):
+    status = h.ok(h.token(scopes=("read",)), "vault_status")
+    assert status["slug"] == "main" and status["writable"] is True and status["sync"]["state"]
+
+
+# --- writing ------------------------------------------------------------------------------------------------------
+def test_create_commits_with_the_token_as_author_and_audits_it(h):
+    plain = h.token(name="claude laptop")
+    out = h.ok(plain, "create_note", path="inbox/idea.md", content="# Idea\ntext\n")
+    assert out["created"] is True and out["commit"] and out["visibility"]["public"] is False
+    assert h.read("inbox/idea.md") == b"# Idea\ntext\n"
+    assert h.git("log", "-1", "--format=%an|%s") == "claude laptop via MCP|mcp: create inbox/idea.md"
+    assert h.git("show", "--name-only", "--format=", "HEAD") == "inbox/idea.md"
+    with h.con.state.sessions() as s:
+        row = s.scalar(select(AuditLog).where(AuditLog.action == "mcp.note_created"))
+    assert row.actor == "mcp:claude laptop" and row.target == "main:inbox/idea.md" and row.detail["token"] == plain[:8]
+    assert plain not in str(row.detail) and plain not in row.actor
+
+
+def test_create_never_overwrites(h):
+    t = h.token()
+    assert "already exists" in h.fail(t, "create_note", path="secret.md", content="x")
+    assert "보물지도" in h.read("secret.md").decode()
+
+
+def test_update_requires_the_current_sha_and_reports_conflicts(h):
+    t = h.token()
+    note = h.ok(t, "read_note", path="Linker.md")
+    h.ok(t, "update_note", path="Linker.md", content="# Linker\nchanged\n", expected_sha=note["sha"])
+    assert h.read("Linker.md") == b"# Linker\nchanged\n"
+    msg = h.fail(t, "update_note", path="Linker.md", content="# stale\n", expected_sha=note["sha"])
+    assert "Conflict" in msg and "read_note" in msg and h.read("Linker.md") == b"# Linker\nchanged\n"
+
+
+def test_the_sha_is_checked_against_the_disk_not_the_index(h):
+    t = h.token()
+    note = h.ok(t, "read_note", path="Linker.md")
+    (h.work / "Linker.md").write_text("# edited in Obsidian, index not yet refreshed\n", encoding="utf-8")
+    assert "Conflict" in h.fail(t, "update_note", path="Linker.md", content="x\n", expected_sha=note["sha"])
+    assert h.read("Linker.md").startswith(b"# edited in Obsidian")
+
+
+def test_crlf_and_bom_survive_an_update(h):
+    t = h.token()
+    (h.work / "bom.md").write_bytes(b"\xef\xbb\xbf# Bom\r\nline\r\n")
+    h.git("add", "bom.md"); h.runner.run(h.work, *IDENT, "commit", "-qm", "bom", "--no-verify")
+    h.con.registry.get("main").index.update_files(["bom.md"])
+    note = h.ok(t, "read_note", path="bom.md")
+    h.ok(t, "update_note", path="bom.md", content="# Bom\nnew line\n", expected_sha=note["sha"])
+    assert h.read("bom.md") == b"\xef\xbb\xbf# Bom\r\nnew line\r\n"
+    note = h.ok(t, "read_note", path="crlf.md")
+    h.ok(t, "append_to_note", path="crlf.md", text="more")
+    assert h.read("crlf.md") == "# CRLF\r\n줄\r\nmore\r\n".encode()
+
+
+def test_append_goes_under_a_heading_and_survives_concurrent_edits(h):
+    t = h.token()
+    h.ok(t, "create_note", path="todo.md", content="# Todo\n## Now\n- a\n## Later\n- z\n")
+    h.ok(t, "append_to_note", path="todo.md", text="- b", heading="Now")
+    assert h.read("todo.md").decode() == "# Todo\n## Now\n- a\n- b\n## Later\n- z\n"
+    assert "Headings in this note" in h.fail(t, "append_to_note", path="todo.md", text="x", heading="Nope")
+    errors: list[str] = []
+
+    def add(i: int) -> None:
+        result = h.call(t, "append_to_note", path="todo.md", text=f"- item{i}")
+        if result.get("isError"):
+            errors.append(result["content"][0]["text"])
+
+    threads = [threading.Thread(target=add, args=(i,)) for i in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(60)
+    body = h.read("todo.md").decode()
+    assert not errors and all(f"- item{i}\n" in body for i in range(6)), (errors, body)
+
+
+def test_move_renames_and_rewrites_links_in_one_commit(h):
+    t = h.token()
+    out = h.ok(t, "move_note", src="dup/Target.md", dst="archive/Renamed.md")
+    assert out["moved_from"] == "dup/Target.md" and out["links_updated"] == ["Linker.md", "홈.md"]
+    assert not (h.work / "dup/Target.md").exists() and (h.work / "archive/Renamed.md").exists()
+    assert h.read("Linker.md").decode() == "# Linker\nsee [[Renamed]] and [[Renamed|별칭]] and ![[Renamed]]\n"
+    assert "[[Renamed]]" in h.read("홈.md").decode() and "[[secret]]" in h.read("홈.md").decode()
+    assert h.git("rev-list", "--count", "HEAD") == str(int(out_count(h)))
+    changed = set(h.git("-c", "core.quotepath=off", "show", "--no-renames", "--name-only", "--format=", "HEAD").split("\n"))
+    assert changed == {"dup/Target.md", "archive/Renamed.md", "Linker.md", "홈.md"}
+    assert h.ok(t, "read_note", path="archive/Renamed.md")["backlinks"] == ["Linker.md", "홈.md"]
+    assert "not found" in h.fail(t, "read_note", path="dup/Target.md")
+
+
+def out_count(h: Harness) -> int:
+    return int(h.git("rev-list", "--count", "HEAD"))
+
+
+def test_move_refuses_an_existing_destination_and_can_skip_link_rewriting(h):
+    t = h.token()
+    assert "already exists" in h.fail(t, "move_note", src="Linker.md", dst="secret.md")
+    h.ok(t, "move_note", src="dup/Target.md", dst="Elsewhere.md", update_links=False)
+    assert "[[Target]]" in h.read("Linker.md").decode()
+
+
+def test_delete_removes_and_commits(h):
+    t = h.token()
+    note = h.ok(t, "read_note", path="Linker.md")
+    assert "Conflict" in h.fail(t, "delete_note", path="Linker.md", expected_sha="0" * 64)
+    assert (h.work / "Linker.md").exists()
+    out = h.ok(t, "delete_note", path="Linker.md", expected_sha=note["sha"])
+    assert out["deleted"] is True and not (h.work / "Linker.md").exists()
+    assert h.git("show", "--name-status", "--format=", "HEAD") == "D\tLinker.md"
+    assert "not found" in h.fail(t, "read_note", path="Linker.md")
+
+
+def test_the_users_own_staged_changes_are_never_swept_into_an_mcp_commit(h):
+    t = h.token()
+    (h.work / "wip.md").write_text("work in progress\n", encoding="utf-8")
+    h.git("add", "wip.md")
+    h.ok(t, "create_note", path="mine.md", content="mine\n")
+    assert h.git("show", "--name-only", "--format=", "HEAD") == "mine.md"
+    assert "wip.md" in h.git("diff", "--cached", "--name-only")
+
+
+# --- publication guard -----------------------------------------------------------------------------------------
+def test_making_a_private_note_public_needs_explicit_confirmation(h):
+    t = h.token()
+    before = h.read("secret.md")
+    msg = h.fail(t, "set_visibility", path="dup/Target.md", public=True)
+    assert "PUBLISH" in msg and "confirm_public" in msg and (h.work / "dup/Target.md").read_text().startswith("# Target")
+    out = h.ok(t, "set_visibility", path="dup/Target.md", public=True, confirm_public=True)
+    assert out["visibility"]["public"] is True
+    assert h.read("dup/Target.md").startswith(b"---\npublish: true\n---\n# Target")
+    assert h.con.client().get("/n/dup/Target").status_code == 200
+    assert h.ok(t, "set_visibility", path="dup/Target.md", public=False)["visibility"]["public"] is False
+    assert h.con.client().get("/n/dup/Target").status_code == 404
+    assert h.read("secret.md") == before
+
+
+def test_a_private_tag_still_wins_and_the_agent_is_told_so(h):
+    t = h.token()
+    out = h.ok(t, "set_visibility", path="secret.md", public=True, confirm_public=True)
+    assert out["visibility"]["public"] is False and "still private" in out["warning"]
+
+
+def test_writes_that_would_publish_are_refused_without_confirmation(h):
+    t = h.token()
+    assert "PUBLISH" in h.fail(t, "create_note", path="blog.md", content="---\npublish: true\n---\n# Post\n")
+    assert not (h.work / "blog.md").exists()
+    h.ok(t, "create_note", path="blog.md", content="---\npublish: true\n---\n# Post\n", confirm_public=True)
+    note = h.ok(t, "read_note", path="Linker.md")
+    assert "PUBLISH" in h.fail(t, "update_note", path="Linker.md", content="---\npublish: true\n---\nx\n", expected_sha=note["sha"])
+    assert "PUBLISH" in h.fail(t, "append_to_note", path="Linker.md", text="#public")
+    h.ok(t, "update_note", path="홈.md", content="---\npublish: true\n---\n# 홈 수정\n", expected_sha=h.ok(t, "read_note", path="홈.md")["sha"])
+
+
+# --- failure handling ------------------------------------------------------------------------------------------------
+def test_a_refused_commit_leaves_no_half_applied_edit(h, monkeypatch):
+    from obsidian_share.sync.gitcmd import GitError
+
+    t = h.token()
+    runtime = h.con.registry.get("main")
+    note = h.ok(t, "read_note", path="Linker.md")
+    original = h.read("Linker.md")
+
+    def refuse(*_a, **_k):
+        raise GitError("commit refused", detail="simulated")
+
+    monkeypatch.setattr(runtime.worker.repo, "commit_paths", refuse)
+    assert "Nothing was changed" in h.fail(t, "create_note", path="new.md", content="x")
+    assert not (h.work / "new.md").exists()
+    assert "Nothing was changed" in h.fail(t, "update_note", path="Linker.md", content="y\n", expected_sha=note["sha"])
+    assert h.read("Linker.md") == original
+    assert "Nothing was changed" in h.fail(t, "delete_note", path="Linker.md")
+    assert h.read("Linker.md") == original
+    h.fail(t, "move_note", src="dup/Target.md", dst="moved.md")
+    assert (h.work / "dup/Target.md").exists() and not (h.work / "moved.md").exists() and h.read("Linker.md") == original
+
+
+def test_oversized_content_is_refused(h):
+    t = h.token()
+    assert "limit" in h.fail(t, "create_note", path="big.md", content="x" * 2_100_000)
+    assert not (h.work / "big.md").exists()
+
+
+def test_internal_errors_do_not_leak_details(h, monkeypatch):
+    t = h.token(scopes=("read",))
+    runtime = h.con.registry.get("main")
+    def boom() -> None:
+        raise RuntimeError("/secret/internal/path")
+
+    monkeypatch.setattr(runtime.index, "snapshot", boom)
+    msg = h.fail(t, "list_notes")
+    assert "/secret/internal/path" not in msg and "Internal error" in msg
+
+
+def test_moving_a_note_into_a_published_folder_needs_confirmation(h):
+    from obsidian_share.vault.visibility import PublishRules
+
+    runtime = h.con.registry.get("main")
+    runtime.set_rules(PublishRules(include_globs=("blog/**",)))
+    t = h.token()
+    assert "PUBLISH" in h.fail(t, "move_note", src="Linker.md", dst="blog/Linker.md")
+    assert (h.work / "Linker.md").exists() and not (h.work / "blog").exists()
+    out = h.ok(t, "move_note", src="Linker.md", dst="blog/Linker.md", confirm_public=True)
+    assert out["visibility"]["public"] is True
+
+
+def test_without_a_vault_argument_a_multi_vault_token_must_choose(h):
+    h.con.create("other", path=h.con.make_vault_dir("other"))
+    h.con.post(h.con.admin, "/admin/vaults/other/enabled", {"enabled": "on"})
+    only_other = h.token(vaults=("other",), name="only-other")
+    assert h.ok(only_other, "vault_status")["slug"] == "other", "a single-vault token needs no `vault`"
+    two = h.token(vaults=("main", "other"), name="two")
+    h.con.post(h.con.admin, "/admin/vaults/other/default", {})
+    assert h.ok(two, "vault_status")["slug"] == "other", "the default vault wins when allowed"
+
+
+def test_an_ambiguous_vault_choice_is_reported_with_the_allowed_slugs(h):
+    h.con.create("other", path=h.con.make_vault_dir("other"))
+    h.con.create("third", path=h.con.make_vault_dir("third"))
+    t = h.token(vaults=("other", "third"), name="two-not-default")
+    msg = h.fail(t, "vault_status")
+    assert "Specify `vault`" in msg and "other, third" in msg and "main" not in msg

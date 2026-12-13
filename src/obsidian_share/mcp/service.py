@@ -1,0 +1,451 @@
+"""MCP tool logic: vault resolution, reads over the FULL vault, and guarded writes.
+
+Public/private never limits what an MCP caller can read or write (the token's scopes and vault
+range are the only limits); it is reported on every result and it gates only ONE thing: a write
+that would turn a private note public needs an explicit ``confirm_public``.
+
+Writes go exclusively through ``VaultRuntime.acommit`` with a ``write`` callback, so path safety,
+locking, ``commit --only`` and the push schedule are the reviewed code paths.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections import Counter
+from collections.abc import Callable
+from datetime import date, datetime
+from pathlib import PurePosixPath
+from typing import Any
+
+from obsidian_share.admin.audit import AuditService
+from obsidian_share.admin.tokens import TokenInfo
+from obsidian_share.mcp.notes import (
+    NoteWriteError,
+    append_text,
+    atomic_write,
+    encode_like,
+    read_for_edit,
+    rewrite_wikilinks,
+    set_frontmatter_flag,
+)
+from obsidian_share.sync.repo import Identity
+from obsidian_share.vault.index import MAX_NOTE_BYTES, NoteRecord
+from obsidian_share.vault.parser import parse_note
+from obsidian_share.vault.paths import PathError, ensure_note_path, resolve_in_vault
+from obsidian_share.vault.registry import VaultRegistry
+from obsidian_share.vault.runtime import VaultRuntime
+from obsidian_share.vault.visibility import evaluate
+
+log = logging.getLogger(__name__)
+DEFAULT_LIST_LIMIT = 50
+MAX_LIST_LIMIT = 200
+MAX_QUERY = 200
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class McpError(Exception):
+    """A refused tool call. The text is shown to an AI agent: say what is wrong and what to do next."""
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _vis(rec: NoteRecord) -> dict[str, Any]:
+    return {"public": rec.visibility.public, "reason": rec.visibility.reason}
+
+
+class _Journal:
+    """Undo steps for a write, run by the worker under its locks if the commit is refused."""
+
+    def __init__(self) -> None:
+        self._steps: list[Callable[[], None]] = []
+
+    def add(self, step: Callable[[], None]) -> None:
+        self._steps.append(step)
+
+    def undo(self) -> None:
+        for step in reversed(self._steps):
+            try:
+                step()
+            except Exception:
+                log.warning("rollback step failed", exc_info=True)
+
+
+class NoteService:
+    def __init__(self, registry: VaultRegistry, audit: AuditService) -> None:
+        self._registry = registry
+        self._audit = audit
+
+    # ------------------------------------------------------------------ resolution
+    def runtime_for(self, info: TokenInfo, vault: str | None, scope: str) -> VaultRuntime:
+        """The vault a call targets. A vault outside the token's range answers exactly like one that
+        does not exist, so a token cannot probe for other vaults."""
+        if scope not in info.scopes:
+            raise McpError(f"This token has no '{scope}' scope. Ask an administrator for a token that includes it.")
+        allowed = sorted(info.vault_slugs)
+        slug = vault
+        if slug is None:
+            default = self._registry.default_slug
+            if default in info.vault_slugs:
+                slug = default
+            elif len(allowed) == 1:
+                slug = allowed[0]
+            else:
+                raise McpError(f"Specify `vault`. Vaults this token can use: {', '.join(allowed) or 'none'}.")
+        runtime = self._registry.get(slug) if slug in info.vault_slugs else None
+        if runtime is None or not runtime.config.enabled or not info.allows(slug, scope):
+            raise McpError(f"Vault {slug!r} was not found or this token cannot access it. Call list_vaults to see the vaults available to you.")
+        return runtime
+
+    @staticmethod
+    def _rel(path: str) -> str:
+        if _CONTROL.search(path):
+            raise McpError("Invalid note path: control characters are not allowed.")
+        try:
+            return ensure_note_path(path)
+        except PathError as exc:
+            raise McpError(f"Invalid note path {path!r}: {exc}. Use a vault-relative path ending in .md, e.g. 'folder/Note.md'.") from None
+
+    @staticmethod
+    def _record(runtime: VaultRuntime, rel: str) -> NoteRecord:
+        rec = runtime.index.snapshot().get(rel)
+        if rec is None:
+            raise McpError(f"Note not found: {rel}. Use list_notes or search_notes to find the right path.")
+        return rec
+
+    # ------------------------------------------------------------------ reads
+    def list_vaults(self, info: TokenInfo) -> dict[str, Any]:
+        if "read" not in info.scopes:
+            raise McpError("This token has no 'read' scope.")
+        rows = []
+        for slug in sorted(info.vault_slugs):
+            runtime = self._registry.get(slug)
+            if runtime is None or not runtime.config.enabled:
+                continue
+            status = runtime.status()
+            rows.append({
+                "slug": slug, "name": status.name, "notes": status.notes,
+                "default": slug == self._registry.default_slug,
+                "writable": "write" in info.scopes and status.read_only_reason is None,
+                "read_only_reason": status.read_only_reason,
+            })
+        return {"vaults": rows}
+
+    def list_notes(
+        self, info: TokenInfo, vault: str | None, folder: str | None, tag: str | None,
+        visibility: str, limit: int, cursor: str | None,
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        if visibility not in {"all", "public", "private"}:
+            raise McpError("visibility must be 'all', 'public' or 'private'.")
+        limit = max(1, min(limit, MAX_LIST_LIMIT))
+        offset = self._cursor(cursor)
+        prefix = folder.strip("/") + "/" if folder and folder.strip("/") else None
+        wanted = tag.lstrip("#").lower() if tag else None
+        rows = []
+        for rec in runtime.index.snapshot().records():
+            if prefix and not rec.path.startswith(prefix):
+                continue
+            if wanted and wanted not in {t.lower() for t in rec.parsed.tags}:
+                continue
+            if visibility != "all" and rec.visibility.public != (visibility == "public"):
+                continue
+            rows.append(rec)
+        page = rows[offset : offset + limit]
+        more = offset + limit < len(rows)
+        return {
+            "notes": [
+                {"path": r.path, "title": r.title, "tags": sorted(r.parsed.tags), "visibility": _vis(r), "size": r.size}
+                for r in page
+            ],
+            "total": len(rows),
+            "next_cursor": str(offset + limit) if more else None,
+        }
+
+    @staticmethod
+    def _cursor(cursor: str | None) -> int:
+        if not cursor:
+            return 0
+        if not cursor.isdigit() or len(cursor) > 9:
+            raise McpError("Invalid cursor: pass the next_cursor value from the previous call unchanged.")
+        return int(cursor)
+
+    def read_note(self, info: TokenInfo, vault: str | None, path: str) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        rel = self._rel(path)
+        snap = runtime.index.snapshot()
+        rec = self._record(runtime, rel)
+        if rec.readonly_reason:
+            raise McpError(f"Note {rel} cannot be read through MCP ({rec.readonly_reason}).")
+        return {
+            "path": rec.path, "title": rec.title, "content": rec.text, "sha": rec.sha,
+            "frontmatter": _jsonable(rec.parsed.frontmatter), "tags": sorted(rec.parsed.tags),
+            "visibility": _vis(rec), "size": rec.size, "modified": datetime.fromtimestamp(rec.mtime).astimezone().isoformat(),
+            "outlinks": snap.outlinks(rel), "backlinks": snap.backlinks(rel, public_only=False),
+            "unresolved_links": sorted({l.target for l in rec.parsed.links if snap.resolve_link(l.target) is None}),
+        }
+
+    def search_notes(
+        self, info: TokenInfo, vault: str | None, query: str, limit: int,
+        tag: str | None, folder: str | None, visibility: str,
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        query = query.strip()
+        if not query or len(query) > MAX_QUERY:
+            raise McpError(f"query must be 1-{MAX_QUERY} characters.")
+        if visibility not in {"all", "public", "private"}:
+            raise McpError("visibility must be 'all', 'public' or 'private'.")
+        limit = max(1, min(limit, MAX_LIST_LIMIT))
+        hits = runtime.index.snapshot().search(query, public_only=False, limit=10_000, tag=tag, folder=folder)
+        if visibility != "all":
+            hits = [h for h in hits if h["public"] == (visibility == "public")]
+        return {"results": hits[:limit], "total": len(hits), "truncated": len(hits) > limit}
+
+    def get_links(self, info: TokenInfo, vault: str | None, path: str, depth: int) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        rel = self._rel(path)
+        self._record(runtime, rel)
+        graph = runtime.index.snapshot().local_graph(rel, depth=max(1, min(depth, 3)), public_only=False)
+        return {"center": rel, **graph}
+
+    def vault_status(self, info: TokenInfo, vault: str | None) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        status = runtime.status()
+        sync = status.sync
+        return {
+            "slug": status.slug, "name": status.name, "notes": status.notes,
+            "writable": status.read_only_reason is None, "read_only_reason": status.read_only_reason,
+            "warnings": list(status.warnings),
+            "sync": None if sync is None else {
+                "state": sync.state, "last_error": sync.last_error,
+                "last_sync_at": sync.last_sync_at.isoformat() if sync.last_sync_at else None,
+                "unpushed_commits": sync.unpushed,
+            },
+        }
+
+    # ------------------------------------------------------------------ write plumbing
+    @staticmethod
+    def _check_size(text: str, what: str = "content") -> None:
+        if len(text.encode("utf-8")) > MAX_NOTE_BYTES:
+            raise McpError(f"{what} is larger than the {MAX_NOTE_BYTES} byte note limit. Split it into several notes.")
+
+    @staticmethod
+    def _guard_publication(
+        runtime: VaultRuntime, rel: str, new_text: str, *, old_rel: str | None, old_text: str | None, confirm: bool
+    ) -> None:
+        """Turning a private note public publishes it to the open web: require explicit confirmation."""
+        rules = runtime.index.rules
+        now_public = evaluate(rel, parse_note(new_text), rules)
+        was_public = old_text is not None and evaluate(old_rel or rel, parse_note(old_text), rules).public
+        if now_public.public and not was_public and not confirm:
+            raise NoteWriteError(
+                f"This change would PUBLISH {rel} on the open website ({now_public.reason}). "
+                "Re-send with confirm_public=true if that is intended; otherwise add `publish: false` "
+                "or a private tag such as #private to keep it private."
+            )
+
+    async def _commit(
+        self, info: TokenInfo, runtime: VaultRuntime, rels: list[str], message: str, action: str,
+        write: Callable[[], None], journal: _Journal, detail: dict[str, Any],
+    ) -> str | None:
+        author = Identity.sanitized(f"{info.name} via MCP", f"{info.owner}@obsidian-share")
+        sha = await runtime.acommit(rels, f"mcp: {message}", author=author, write=write, rollback=journal.undo)
+        await asyncio.to_thread(
+            self._audit.record, f"mcp:{info.name}", action, target=f"{runtime.config.slug}:{rels[0]}",
+            detail={"token": info.prefix, "owner": info.owner, "commit": sha, **detail},
+        )
+        return sha
+
+    @staticmethod
+    def _fresh(runtime: VaultRuntime, rel: str) -> NoteRecord | None:
+        return runtime.index.snapshot().get(rel)
+
+    def _result(self, runtime: VaultRuntime, rel: str, sha: str | None, **extra: Any) -> dict[str, Any]:
+        rec = self._fresh(runtime, rel)
+        out: dict[str, Any] = {"path": rel, "commit": sha}
+        if rec is not None:
+            out.update(sha=rec.sha, visibility=_vis(rec))
+        return {**out, **extra}
+
+    @staticmethod
+    def _remember(journal: _Journal, runtime: VaultRuntime, rel: str, previous: bytes | None) -> None:
+        """Undo for one file: restore its bytes, or remove it if it did not exist before."""
+        def undo() -> None:
+            if previous is None:
+                resolve_in_vault(runtime.root, rel).unlink(missing_ok=True)
+            else:
+                atomic_write(runtime.root, rel, previous)
+        journal.add(undo)
+
+    # ------------------------------------------------------------------ writes
+    async def create_note(self, info: TokenInfo, vault: str | None, path: str, content: str, confirm_public: bool) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        rel = self._rel(path)
+        self._check_size(content)
+        if self._fresh(runtime, rel) is not None:
+            raise McpError(f"Note already exists: {rel}. Use update_note (with expected_sha from read_note) or append_to_note.")
+        journal = _Journal()
+
+        def write() -> None:
+            if (runtime.root / rel).exists() or resolve_in_vault(runtime.root, rel).exists():
+                raise NoteWriteError(f"Note already exists: {rel}. Use update_note or append_to_note.")
+            self._guard_publication(runtime, rel, content, old_rel=None, old_text=None, confirm=confirm_public)
+            self._remember(journal, runtime, rel, None)
+            atomic_write(runtime.root, rel, encode_like(None, content))
+
+        sha = await self._commit(info, runtime, [rel], f"create {rel}", "mcp.note_created", write, journal, {})
+        return self._result(runtime, rel, sha, created=True)
+
+    async def update_note(
+        self, info: TokenInfo, vault: str | None, path: str, content: str, expected_sha: str, confirm_public: bool
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        rel = self._rel(path)
+        self._check_size(content)
+        self._record(runtime, rel)
+        journal = _Journal()
+
+        def write() -> None:
+            read, old_text = read_for_edit(runtime.root, rel)
+            if read.sha != expected_sha:
+                raise NoteWriteError(
+                    f"Conflict: {rel} changed since you read it (current sha {read.sha}). "
+                    "Call read_note again, merge your change into the new content, and retry with the new sha."
+                )
+            self._guard_publication(runtime, rel, content, old_rel=rel, old_text=old_text, confirm=confirm_public)
+            self._remember(journal, runtime, rel, read.data)
+            atomic_write(runtime.root, rel, encode_like(read.data, content))
+
+        sha = await self._commit(info, runtime, [rel], f"update {rel}", "mcp.note_updated", write, journal, {})
+        return self._result(runtime, rel, sha, changed=sha is not None)
+
+    async def append_to_note(
+        self, info: TokenInfo, vault: str | None, path: str, text: str, heading: str | None,
+        expected_sha: str | None, confirm_public: bool,
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        rel = self._rel(path)
+        self._check_size(text, "text")
+        self._record(runtime, rel)
+        journal = _Journal()
+
+        def write() -> None:
+            read, old_text = read_for_edit(runtime.root, rel)
+            if expected_sha is not None and read.sha != expected_sha:
+                raise NoteWriteError(f"Conflict: {rel} changed (current sha {read.sha}). Call read_note and retry.")
+            new_text = append_text(old_text, text, heading)
+            self._check_size(new_text, "the resulting note")
+            self._guard_publication(runtime, rel, new_text, old_rel=rel, old_text=old_text, confirm=confirm_public)
+            self._remember(journal, runtime, rel, read.data)
+            atomic_write(runtime.root, rel, encode_like(read.data, new_text))
+
+        sha = await self._commit(info, runtime, [rel], f"append to {rel}", "mcp.note_appended", write, journal, {"heading": heading})
+        return self._result(runtime, rel, sha, changed=sha is not None)
+
+    async def set_visibility(
+        self, info: TokenInfo, vault: str | None, path: str, public: bool, confirm_public: bool
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        rel = self._rel(path)
+        self._record(runtime, rel)
+        key = runtime.index.rules.frontmatter_keys[0] if runtime.index.rules.frontmatter_keys else "publish"
+        journal = _Journal()
+
+        def write() -> None:
+            read, old_text = read_for_edit(runtime.root, rel)
+            new_text = set_frontmatter_flag(old_text, key, public)
+            self._guard_publication(runtime, rel, new_text, old_rel=rel, old_text=old_text, confirm=confirm_public)
+            self._remember(journal, runtime, rel, read.data)
+            atomic_write(runtime.root, rel, encode_like(read.data, new_text))
+
+        sha = await self._commit(
+            info, runtime, [rel], f"set {key}: {str(public).lower()} on {rel}", "mcp.visibility_changed",
+            write, journal, {"requested_public": public},
+        )
+        out = self._result(runtime, rel, sha, changed=sha is not None)
+        if public and not out.get("visibility", {}).get("public", False):
+            out["warning"] = (
+                f"`{key}: true` is set, but the note is still private because: {out['visibility']['reason']}. "
+                "Remove the conflicting private tag or rule to publish it."
+            )
+        return out
+
+    async def delete_note(self, info: TokenInfo, vault: str | None, path: str, expected_sha: str | None) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        rel = self._rel(path)
+        self._record(runtime, rel)
+        journal = _Journal()
+
+        def write() -> None:
+            read, _ = read_for_edit(runtime.root, rel)
+            if expected_sha is not None and read.sha != expected_sha:
+                raise NoteWriteError(f"Conflict: {rel} changed (current sha {read.sha}). Call read_note and retry.")
+            self._remember(journal, runtime, rel, read.data)
+            resolve_in_vault(runtime.root, rel).unlink()
+
+        sha = await self._commit(info, runtime, [rel], f"delete {rel}", "mcp.note_deleted", write, journal, {})
+        return {"path": rel, "deleted": sha is not None, "commit": sha}
+
+    async def move_note(
+        self, info: TokenInfo, vault: str | None, src: str, dst: str, update_links: bool, confirm_public: bool
+    ) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "write")
+        src_rel, dst_rel = self._rel(src), self._rel(dst)
+        if src_rel == dst_rel:
+            raise McpError("src and dst are the same path.")
+        snap = runtime.index.snapshot()
+        self._record(runtime, src_rel)
+        if snap.get(dst_rel) is not None:
+            raise McpError(f"Destination already exists: {dst_rel}. Choose another path or delete it first.")
+        linkers = [p for p in snap.backlinks(src_rel, public_only=False) if p != src_rel] if update_links else []
+        dst_noext = dst_rel[:-3]
+        stems = Counter(PurePosixPath(p).stem for p in snap.paths() if p != src_rel)
+        short = PurePosixPath(dst_rel).stem
+
+        def new_target(raw: str) -> str:
+            return dst_noext if "/" in raw or stems[short] else short
+
+        def resolves(raw: str) -> str | None:
+            return snap.resolve_link(raw, public_only=False)
+
+        journal = _Journal()
+        changed: list[str] = []
+
+        def write() -> None:
+            _, src_text = read_for_edit(runtime.root, src_rel)
+            src_abs = resolve_in_vault(runtime.root, src_rel)
+            dst_abs = resolve_in_vault(runtime.root, dst_rel)
+            if dst_abs.exists() or (runtime.root / dst_rel).exists():
+                raise NoteWriteError(f"Destination already exists: {dst_rel}.")
+            self._guard_publication(runtime, dst_rel, src_text, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
+            plan: list[tuple[str, bytes, bytes]] = []  # decide every rewrite BEFORE touching the disk
+            for linker in linkers:
+                read, text = read_for_edit(runtime.root, linker)
+                updated = rewrite_wikilinks(text, source=src_rel, resolves=resolves, new_target=new_target)
+                if updated != text:
+                    plan.append((linker, read.data, encode_like(read.data, updated)))
+            dst_abs.parent.mkdir(parents=True, exist_ok=True)
+            src_abs.rename(dst_abs)
+            journal.add(lambda: (dst_abs.rename(src_abs)))
+            for linker, before, after in plan:
+                self._remember(journal, runtime, linker, before)
+                atomic_write(runtime.root, linker, after)
+                changed.append(linker)
+
+        rels = [src_rel, dst_rel, *linkers]
+        sha = await self._commit(
+            info, runtime, rels, f"move {src_rel} -> {dst_rel}", "mcp.note_moved", write, journal,
+            {"to": dst_rel, "links_updated": len(changed)},
+        )
+        return {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
