@@ -1,0 +1,12 @@
+# Optional: hand the app a git token as a Docker secret instead of typing it in the console.
+#   printf '%s' "ghp_xxx" > secrets/git_pat_main.txt && chmod 600 secrets/git_pat_main.txt
+#   docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d
+# The file name is git_pat_<vault slug>; a secret beats an env value, which beats the console's value.
+services:
+  app:
+    secrets:
+      - git_pat_main
+
+secrets:
+  git_pat_main:
+    file: ./secrets/git_pat_main.txt

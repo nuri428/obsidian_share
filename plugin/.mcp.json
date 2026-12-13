@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "obsidian": {
+      "type": "http",
+      "url": "${OBSIDIAN_SHARE_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${OBSIDIAN_SHARE_TOKEN}"
+      }
+    }
+  }
+}

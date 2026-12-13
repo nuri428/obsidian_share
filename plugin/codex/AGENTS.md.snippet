@@ -1,0 +1,11 @@
+## Obsidian vault (MCP server "obsidian")
+
+Notes live in the user's Obsidian vault, reachable through the `obsidian_*` MCP tools. The tools see public AND
+private notes; each note carries `visibility`.
+
+- Find with `obsidian_search_notes` / `obsidian_list_notes`, read with `obsidian_read_note` (it returns `sha`).
+- Add text with `obsidian_append_to_note`; replace a note only with `obsidian_update_note(expected_sha=<sha you just read>)`.
+  On a Conflict error read again and merge; never guess a sha.
+- New notes: `obsidian_create_note` (never overwrites). Rename: `obsidian_move_note` (fixes wikilinks).
+- Never publish: pass `confirm_public=true` only when the user explicitly asked to make a note public.
+- Link with [[wikilinks]]; do not touch `.obsidian/` or `.git/`. Report the path and commit of every change.

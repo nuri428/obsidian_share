@@ -1,18 +1,119 @@
 # obsidian-share
 
-Git 기반 Obsidian 볼트를 공개 읽기 전용 웹(그래프 + Markdown 렌더링)으로 서빙하고,
-access token 기반 MCP 서버로 Claude / Codex 등에서 조회·CRUD 할 수 있게 하는 프로젝트입니다.
+Git으로 관리되는 **Obsidian 볼트**를 한 곳에서 공유합니다.
 
-## 현재 상태 (1차)
+- **방문자**: 고정 주소의 웹사이트에서 **그래프 뷰와 Markdown 렌더링 노트**를 읽기 전용으로 봅니다. 공개로 지정한 노트만 보입니다.
+- **관리자**: 로그인한 콘솔에서 Git 주소, 동기화 간격, 공개 규칙, 테마, 사용자, MCP 토큰을 관리합니다.
+- **에이전트(Claude Code / Codex)**: 발급받은 access token으로 **MCP**를 통해 볼트를 조회·검색·생성·수정·이동·삭제합니다. 공개/비공개와 무관하게 전체 볼트를 다룹니다.
+- 모든 변경은 **git commit**으로 남고, Obsidian 앱에서 한 변경은 주기적 pull로 반영됩니다. 단일 원천은 git입니다.
 
-- 볼트 코어: 경로 안전성(`vault/paths.py`), 노트 파서(`vault/parser.py`),
-  공개 규칙 평가(`vault/visibility.py`), 링크/그래프/검색 인덱스(`vault/index.py`)
-- 렌더링, 공개 웹, Git 동기화, 관리 콘솔, MCP 서버는 순차 구현 예정
+```
+방문자 ──▶ /            공개 웹 (그래프, 노트, 검색)        ┐
+관리자 ──▶ /admin       관리 콘솔 (세션 + CSRF)              ├─ FastAPI 프로세스 1개
+에이전트 ─▶ /mcp        MCP (Bearer 토큰, 요청마다 검증)      ┘     │
+                                                          SQLite(app.db)   볼트 작업 트리(git)
+```
+
+## 빠른 시작 (로컬)
+
+```bash
+uv sync
+export SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export SETUP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export VAULT_PATH=~/Obsidian/MyVault          # 이미 clone된 볼트: 다시 clone하지 않고 그대로 씁니다
+export VAULTS_ROOT=~/Obsidian                 # 콘솔에서 고를 수 있는 볼트의 허용 루트
+uv run obsidian-share run                      # http://127.0.0.1:8000
+```
+
+1. `http://127.0.0.1:8000/admin/setup`에서 `SETUP_TOKEN`과 함께 **첫 관리자**를 만듭니다. 이후 `SETUP_TOKEN`은 지워도 됩니다.
+2. 콘솔에서 볼트, 공개 규칙, 테마를 확인합니다. **기본 정책은 opt-in**이라, 노트에 `publish: true`(또는 `#public`)를 써야 공개됩니다.
+3. **MCP 토큰** 메뉴에서 토큰을 만들면 Claude/Codex 설정이 채워진 상태로 한 번만 표시됩니다.
+
+## 서버 배포 (Docker + Caddy)
+
+```bash
+cp .env.example .env        # SECRET_KEY, BASE_URL, SETUP_TOKEN, DOMAIN, HOST_VAULT_DIR, PUID/PGID 를 채웁니다
+docker compose up -d --build
+```
+
+- **Caddy**가 80/443에서 HTTPS 인증서를 자동 발급하고 앱으로 프록시합니다. 앱 포트는 밖으로 열리지 않습니다.
+- 이미 clone된 볼트는 `HOST_VAULT_DIR`로 마운트됩니다(`/vaults/main`, 첫 실행에 기본 볼트로 자동 등록). `PUID/PGID`를 그 폴더 소유자와 맞추면 git의 `dubious ownership` 오류가 없습니다.
+- 앱 컨테이너는 root로 시작해 uid만 맞춘 뒤 **권한을 내립니다**(`gosu`). `cap_drop: ALL`(필요한 3개만 추가), `no-new-privileges`가 적용됩니다.
+- **PAT**: 콘솔에 입력하면 암호화되어 DB에 저장됩니다. Docker secret으로 주려면 `secrets/git_pat_<볼트 slug>`를 만들고
+  `docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d` 로 실행하세요. 우선순위는 **secret 파일 > 환경변수(`GIT_PAT_<SLUG>`) > 콘솔 값**이며, PAT는 URL이나 `.git/config`에 저장되지 않습니다.
+- `/admin`과 `/hooks`를 사내망으로만 열고 싶으면 `Caddyfile`의 주석 처리된 `@console`/`@outsiders` 블록을 켜세요.
+
+## 설정 (환경변수)
+
+| 변수 | 필수 | 설명 |
+|---|---|---|
+| `SECRET_KEY` | ✅ | 32자 이상 무작위. 로그인 토큰 서명과 저장된 git 자격증명 암호화에 쓰입니다. 바꾸면 저장된 자격증명을 못 읽으니 `SECRET_KEY_PREVIOUS`(JSON 목록)로 교체하세요 |
+| `BASE_URL` | ✅ | 공개 주소. `https://`이면 Secure 쿠키(`__Host-`)가 켜지고, MCP의 Host/Origin 검증 기준이 됩니다 |
+| `SETUP_TOKEN` | 첫 실행 | 16자 이상. `/admin/setup`을 열어 첫 관리자를 만듭니다. 비어 있으면 설정은 닫혀 있습니다 |
+| `DATA_DIR` | | `app.db`, 키, git 홈, 콘솔에서 clone한 볼트 (기본 `./data`) |
+| `VAULTS_ROOT` | | 콘솔에서 기존 경로를 고를 수 있는 허용 루트 |
+| `VAULT_PATH` | | 첫 실행에 `main` 볼트로 자동 등록할 경로 |
+| `TRUSTED_PROXIES` | | 쉼표로 구분한 IP/CIDR. 여기에 속한 프록시가 보낸 `X-Forwarded-For`만 믿습니다 |
+| `GIT_PAT`, `GIT_PAT_ALLOWED_HOSTS` | | 모든 볼트에 쓰는 토큰. 목록에 있는 호스트로만 전달되고, 목록이 없으면 쓰지 않습니다 |
+
+## 관리 콘솔
+
+| 메뉴 | 역할 | 내용 |
+|---|---|---|
+| 볼트 | admin / operator | 기존 경로 사용 또는 Git URL로 clone, 브랜치, 동기화 간격, push 지연, 연결 테스트, 지금 동기화. **Git 주소·경로·자격증명·삭제는 admin 전용** |
+| 공개 규칙 | admin / operator | 기본 정책, frontmatter 키, 공개/비공개 태그, include/exclude glob, 판정 사유가 보이는 미리보기 |
+| 테마 | admin / operator | 프리셋 4종, 라이트/다크, 강조색, 사이트명, 푸터 |
+| MCP 토큰 | admin / operator | 범위(read/write), 볼트 범위, 만료. 평문은 **한 번만** 표시. **write 토큰은 admin만 발급** |
+| 사용자 | admin | 생성, 역할 변경, 비활성화, 비밀번호 재설정(임시), 삭제. 마지막 관리자는 보호됩니다 |
+| 감사 로그 | admin | 로그인, 설정 변경, 토큰, MCP 쓰기 기록 (비밀값은 기록하지 않습니다) |
+
+### 공개 규칙 (opt-in 기본)
+충돌하면 **비공개가 이깁니다**. 우선순위: `publish: false` → 비공개 태그(`#private`, `#draft`) → exclude glob → `publish: true` → 공개 태그(`#public`, `#publish`) → include glob → 기본 정책. 비공개 노트는 웹, 그래프, 검색, 첨부에서 모두 404이고, 공개 노트 안의 비공개 링크는 일반 텍스트로 보입니다. **MCP는 이 규칙의 영향을 받지 않습니다.**
+
+## MCP로 쓰기
+
+토큰을 만들면 설정이 채워진 화면이 나옵니다. 직접 하려면:
+
+```bash
+claude mcp add --transport http obsidian https://vault.example.com/mcp \
+  --header "Authorization: Bearer osk_..."
+```
+Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_token_env_var = "OBSIDIAN_SHARE_TOKEN"`를 넣습니다. Skill까지 한 번에 쓰려면 [`plugin/`](plugin/README.md)을 사용하세요(Claude Code 플러그인 + Codex 설정/AGENTS 스니펫).
+
+| 툴 | scope | 설명 |
+|---|---|---|
+| `obsidian_list_vaults` | read | 토큰이 쓸 수 있는 볼트 |
+| `obsidian_list_notes` | read | 폴더/태그/공개 여부 필터, 페이지네이션 |
+| `obsidian_read_note` | read | 본문, frontmatter, `sha`, 공개 판정, 링크/백링크 |
+| `obsidian_search_notes` | read | 공개/비공개 **전체** 검색 |
+| `obsidian_get_links` | read | 링크 그래프 |
+| `obsidian_vault_status` | read | 동기화 상태 |
+| `obsidian_create_note` | write | 새 노트 (덮어쓰지 않음) |
+| `obsidian_update_note` | write | `expected_sha`로 낙관적 동시성 제어 |
+| `obsidian_append_to_note` | write | 끝 또는 헤딩 아래에 추가 |
+| `obsidian_set_visibility` | write | frontmatter 공개 플래그 |
+| `obsidian_move_note` | write | 이동 + 위키링크 갱신, 커밋 1개 |
+| `obsidian_delete_note` | write | 삭제 (git으로 복구 가능) |
+
+- 토큰은 **명시한 볼트에만** 접근합니다("모든 볼트" 토큰은 없습니다). 폐기, 만료, 소유자 비활성화, 관리자 강등은 **다음 호출에 바로** 반영됩니다.
+- 비공개 노트를 공개로 바꾸는 쓰기는 `confirm_public=true` 없이는 거부됩니다.
+- 커밋 작성자는 `<토큰 이름> via MCP`이고, 서버는 **자기가 건드린 경로만** 커밋합니다(사용자가 스테이징한 변경은 건드리지 않습니다).
+
+## Git 동기화
+- 쓰기는 즉시 commit하고 push는 잠시 모아서 합니다. pull은 **fast-forward만** 하며 autostash는 쓰지 않습니다(열려 있는 파일을 덮어쓰지 않기 위해).
+- 호스트의 Obsidian Git 플러그인이 같은 폴더를 관리한다면 볼트의 `sync_owner`를 `external`로 두세요. 서버는 pull/push를 하지 않고 따라가기만 합니다.
+- git 2.39 미만이면 경고합니다. 배포 이미지는 2.39를 씁니다.
+
+## 운영
+- **프로세스는 하나**여야 합니다(`workers=1`). 인덱스, 동기화 루프, push 지연이 프로세스 안에 있습니다.
+- **백업**: `DATA_DIR`의 `app.db`와 `keys/`. 스키마 마이그레이션은 시작할 때 자동 실행되고, 실행 전에 `app.db.bak-*`을 만듭니다.
+- **보안 모델**: 관리자 계정만 존재하고 웹 열람은 항상 익명입니다. 로그인은 사용자명+IP로 지수 백오프, 세션은 서버 측에서 즉시 무효화할 수 있고, 모든 POST에 CSRF 토큰과 Origin 검사가 적용됩니다. MCP에는 CORS가 없고 Host/Origin을 `BASE_URL`과 대조합니다.
 
 ## 개발
 
 ```bash
 uv sync
-uv run pytest --cov
+uv run pytest --cov          # 단위 + 통합(실제 git, 실제 HTTP, 실제 MCP 호출)
 uv run ruff check src tests
 ```
+`evals/`에는 MCP용 평가 세트(픽스처 볼트 + 질문 10개)가 있고, 정답은 테스트가 읽기 툴만으로 다시 계산해 검증합니다.

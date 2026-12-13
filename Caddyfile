@@ -1,0 +1,26 @@
+# DOMAIN comes from .env (docker-compose passes it through). Certificates are obtained automatically.
+{$DOMAIN} {
+	encode zstd gzip
+
+	# the biggest legitimate request is a 2 MB note, JSON-escaped, on /mcp
+	request_body {
+		max_size 5MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# Optional hardening: only let your own network reach the console and the webhooks.
+	# @console path /admin /admin/* /hooks/*
+	# @outsiders not remote_ip 203.0.113.0/24 192.0.2.7
+	# respond @console @outsiders 403
+
+	# Caddy replaces any client-supplied X-Forwarded-For with the real peer address, which the app trusts
+	# only because this container's address is in TRUSTED_PROXIES.
+	reverse_proxy app:8000 {
+		health_uri /healthz
+		health_interval 30s
+	}
+}

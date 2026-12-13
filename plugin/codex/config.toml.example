@@ -1,0 +1,4 @@
+# Add to ~/.codex/config.toml, then:  export OBSIDIAN_SHARE_TOKEN="osk_..."
+[mcp_servers.obsidian]
+url = "https://vault.example.com/mcp"
+bearer_token_env_var = "OBSIDIAN_SHARE_TOKEN"

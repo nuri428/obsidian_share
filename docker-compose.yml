@@ -1,0 +1,65 @@
+# Production layout: Caddy terminates HTTPS on your domain; the app is reachable only through it.
+#   cp .env.example .env   (fill it in)   &&   docker compose up -d --build
+name: obsidian-share
+
+services:
+  app:
+    build: .
+    image: obsidian-share:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      VAULTS_ROOT: /vaults
+      VAULT_PATH: /vaults/main            # an already-cloned vault, registered as "main" on first start
+      TRUSTED_PROXIES: 172.30.0.0/24      # the Caddy container: only then is X-Forwarded-For believed
+      PUID: ${PUID:-1000}                 # the host user that owns HOST_VAULT_DIR
+      PGID: ${PGID:-1000}
+    volumes:
+      - app-data:/data                    # app.db, keys, git homes, clones made from the console
+      - ${HOST_VAULT_DIR:?set HOST_VAULT_DIR in .env}:/vaults/main
+    networks:
+      app-net:
+        ipv4_address: 172.30.0.10
+    # no `ports:` on purpose: the only way in is Caddy
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]      # exactly what the entrypoint needs before it drops root
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      app-net:
+        ipv4_address: 172.30.0.2
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  app-net:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  app-data:
+  caddy-data:
+  caddy-config:

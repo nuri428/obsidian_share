@@ -1,0 +1,116 @@
+"""Deployment artefacts stay consistent with the code (stage 8): plugin, compose, Caddy, env example."""
+
+import asyncio
+import json
+import re
+import tomllib
+from pathlib import Path
+
+import pytest
+import yaml
+
+from obsidian_share.core.config import AppSettings
+from obsidian_share.mcp.server import build_mcp
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def tool_names() -> set[str]:
+    mcp = build_mcp(None, None, None)  # type: ignore[arg-type]
+    return {tool.name for tool in asyncio.run(mcp.list_tools())}
+
+
+# --- plugin ------------------------------------------------------------------------------------------------
+def test_plugin_manifest_and_mcp_config():
+    manifest = json.loads((ROOT / "plugin/.claude-plugin/plugin.json").read_text())
+    assert manifest["name"] == "obsidian-vault" and manifest["version"] and manifest["description"]
+    server = json.loads((ROOT / "plugin/.mcp.json").read_text())["mcpServers"]["obsidian"]
+    assert server["type"] == "http" and server["url"] == "${OBSIDIAN_SHARE_URL}/mcp"
+    assert server["headers"]["Authorization"] == "Bearer ${OBSIDIAN_SHARE_TOKEN}"
+    assert "osk_" not in json.dumps(server), "no token is ever committed"
+
+
+def test_the_skill_mentions_every_tool_and_only_real_ones():
+    skill = (ROOT / "plugin/skills/obsidian-vault/SKILL.md").read_text()
+    head = skill.split("---")[1]
+    assert re.search(r"^name: obsidian-vault$", head, re.MULTILINE) and re.search(r"^description: .{60,}", head, re.MULTILINE)
+    mentioned = set(re.findall(r"\bobsidian_[a-z_]+\b", skill))
+    real = tool_names()
+    assert mentioned <= real, f"the skill names tools that do not exist: {mentioned - real}"
+    assert real == {"obsidian_" + n for n in ["list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status", "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note"]}
+    for must in ("confirm_public", "expected_sha", "has_more", "next_cursor", "Conflict"):
+        assert must in skill, must
+
+
+def test_codex_examples_use_a_bearer_env_var_and_mention_real_tools():
+    config = tomllib.loads((ROOT / "plugin/codex/config.toml.example").read_text())["mcp_servers"]["obsidian"]
+    assert config["url"].endswith("/mcp") and config["bearer_token_env_var"] == "OBSIDIAN_SHARE_TOKEN"
+    snippet = (ROOT / "plugin/codex/AGENTS.md.snippet").read_text()
+    assert set(re.findall(r"\bobsidian_[a-z_]+\b", snippet)) <= tool_names()
+
+
+# --- compose / docker / caddy ---------------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def compose():
+    return yaml.safe_load((ROOT / "docker-compose.yml").read_text())
+
+
+def test_the_app_is_only_reachable_through_caddy_and_runs_hardened(compose):
+    app, caddy = compose["services"]["app"], compose["services"]["caddy"]
+    assert "ports" not in app and "expose" not in app
+    assert app["cap_drop"] == ["ALL"] and set(app["cap_add"]) == {"CHOWN", "SETUID", "SETGID"}
+    assert "no-new-privileges:true" in app["security_opt"] and "no-new-privileges:true" in caddy["security_opt"]
+    assert caddy["cap_drop"] == ["ALL"] and caddy["cap_add"] == ["NET_BIND_SERVICE"]
+    assert app["env_file"] == ".env" and app["environment"]["TRUSTED_PROXIES"] == "172.30.0.0/24"
+    assert caddy["networks"]["app-net"]["ipv4_address"] == "172.30.0.2"
+    subnet = compose["networks"]["app-net"]["ipam"]["config"][0]["subnet"]
+    assert subnet == "172.30.0.0/24" and app["networks"]["app-net"]["ipv4_address"].startswith("172.30.0.")
+
+
+def test_the_vault_mount_and_data_volume(compose):
+    volumes = compose["services"]["app"]["volumes"]
+    assert "app-data:/data" in volumes and any(v.endswith(":/vaults/main") for v in volumes)
+    assert compose["services"]["app"]["environment"]["VAULT_PATH"] == "/vaults/main"
+    assert not any("secrets" in str(v) for v in volumes), "secrets are mounted by Docker, never bind-mounted"
+
+
+def test_the_pat_override_matches_the_credential_lookup():
+    override = yaml.safe_load((ROOT / "docker-compose.pat.yml").read_text())
+    assert override["services"]["app"]["secrets"] == ["git_pat_main"], "file name is git_pat_<slug>"
+    assert "git_pat_main" in override["secrets"]
+
+
+def test_caddyfile_terminates_tls_for_the_domain_and_limits_bodies():
+    caddy = (ROOT / "Caddyfile").read_text()
+    assert "{$DOMAIN}" in caddy and "reverse_proxy app:8000" in caddy
+    assert "Strict-Transport-Security" in caddy and re.search(r"max_size\s+\d+MB", caddy)
+    assert "trusted_proxies" not in caddy.replace("#", ""), "Caddy must overwrite client X-Forwarded-For"
+
+
+def test_the_image_is_built_safely():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "COPY .env" not in dockerfile and "ENV SECRET_KEY" not in dockerfile and "SETUP_TOKEN" not in dockerfile
+    assert 'ENTRYPOINT ["docker-entrypoint.sh"]' in dockerfile and "gosu" in dockerfile and "git " in dockerfile
+    assert '"--port", "8000"' in dockerfile and "--workers" not in dockerfile
+    entry = (ROOT / "docker-entrypoint.sh").read_text()
+    assert "exec gosu app" in entry and "chown -R" in entry and "/vaults" not in entry.replace("# ", "").split("chown")[1]
+    assert (ROOT / "docker-entrypoint.sh").stat().st_mode & 0o111, "entrypoint must be executable"
+    ignore = (ROOT / ".dockerignore").read_text().split()
+    for secret in (".env", "secrets", "data", ".git", "*.db"):
+        assert secret in ignore, secret
+
+
+def test_env_example_documents_every_setting_and_ships_no_secret():
+    text = (ROOT / ".env.example").read_text()
+    keys = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", text, re.MULTILINE))
+    settings = {name.upper() for name in AppSettings.model_fields}
+    assert {"SECRET_KEY", "BASE_URL", "SETUP_TOKEN", "DOMAIN", "HOST_VAULT_DIR", "PUID", "PGID"} <= keys
+    assert (settings - {"DATA_DIR", "VAULTS_ROOT", "VAULT_PATH", "TRUSTED_PROXIES"}) <= keys, "a setting is undocumented"
+    for line in text.splitlines():
+        if line.startswith(("SECRET_KEY=", "SETUP_TOKEN=", "GIT_PAT=")):
+            assert line.split("=", 1)[1] == "", f"{line.split('=')[0]} must be empty in the example"
+
+
+def test_gitignore_keeps_secrets_out_of_the_repo():
+    ignored = (ROOT / ".gitignore").read_text().split()
+    assert ".env" in ignored and "secrets/" in ignored and "data/" in ignored

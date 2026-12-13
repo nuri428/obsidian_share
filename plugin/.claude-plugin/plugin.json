@@ -1,0 +1,7 @@
+{
+  "name": "obsidian-vault",
+  "version": "0.1.0",
+  "description": "Read, search and edit your Obsidian vault through your own obsidian-share server (MCP), with a skill that teaches the safe workflow.",
+  "author": { "name": "obsidian-share" },
+  "keywords": ["obsidian", "notes", "mcp", "vault"]
+}
