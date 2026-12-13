@@ -218,7 +218,9 @@ class VaultAdmin:
         if row is None:
             raise KeyError(slug)
         old, warnings = self.config_of(row)
-        host_changed = _host_of(old.git_url) != _host_of(git_url) and old.git_url is not None and git_url is not None
+        # "no address" counts as a host of its own: clearing the address and entering another one in a second save must
+        # not be a way around the protection below (A -> none -> B is two changes, and both are checked)
+        host_changed = _host_of(old.git_url) != _host_of(git_url)
         # A stored token was given for ONE host. Pointing the vault at another host must not carry it along (a typo or a
         # hostile address would receive it at the very first connection test): the administrator enters one for the new host.
         if host_changed and self.registry.ambient_token_blocks_host(old, _host_of(git_url)):
