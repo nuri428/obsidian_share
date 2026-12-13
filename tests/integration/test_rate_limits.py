@@ -164,7 +164,7 @@ def test_a_slow_trickle_of_requests_is_never_refused(tmp_path):
 
 def test_the_mcp_address_cap_follows_the_same_proxy_rules_as_the_website(tmp_path):
     (tmp_path / "a").mkdir()
-    behind_proxy = Harness(tmp_path / "a", rate_limit_mcp_ip_per_minute=12, trusted_proxies="testclient")  # burst 3
+    behind_proxy = Harness(tmp_path / "a", rate_limit_mcp_ip_per_minute=12, trusted_proxies="10.9.9.9", peer="10.9.9.9")  # burst 3
     with behind_proxy.client:
         for _ in range(3):
             behind_proxy.rpc("osk_" + "x" * 43, "tools/list", headers={"X-Forwarded-For": "198.51.100.1"})

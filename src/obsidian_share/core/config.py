@@ -7,6 +7,7 @@ users, tokens) lives in the database and is edited through the admin console.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +21,7 @@ _PLACEHOLDERS = ("change", "secret", "password", "example", "default", "todo", "
 
 
 MIN_SETUP_TOKEN_LENGTH = 16
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 
 class AppSettings(BaseSettings):
@@ -33,6 +35,7 @@ class AppSettings(BaseSettings):
     vaults_root: Path | None = None
     vault_path: Path | None = None
     trusted_proxies: str = ""
+    log_level: str = "INFO"
     # Requests per minute; 0 switches a limit off. Bursts are a quarter of the minute (at least 3).
     rate_limit_public_per_minute: int = Field(default=240, ge=0, description="page views and graph API, per client address")
     rate_limit_search_per_minute: int = Field(default=30, ge=0, description="/api/search, per client address")
@@ -71,10 +74,43 @@ class AppSettings(BaseSettings):
             raise ValueError("BASE_URL must be an http(s) URL with a host")
         return value.rstrip("/")
 
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _valid_proxies(cls, value: str) -> str:
+        for part in (p.strip() for p in value.split(",") if p.strip()):
+            try:
+                ipaddress.ip_network(part, strict=False)
+            except ValueError:
+                raise ValueError(f"TRUSTED_PROXIES: {part!r} is not an IP address or a CIDR range (hostnames are not allowed)") from None
+        return value
+
+    @field_validator("log_level")
+    @classmethod
+    def _valid_log_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+            raise ValueError("LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR")
+        return level
+
     @field_validator("data_dir")
     @classmethod
     def _expand(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @property
+    def allowed_origins(self) -> tuple[str, ...]:
+        """The origins a browser may come from: BASE_URL, and (only when BASE_URL itself is loopback) its
+        loopback aliases, so ``http://127.0.0.1:8000`` and ``http://localhost:8000`` both work on a laptop."""
+        parts = urlsplit(self.base_url)
+        origins = [f"{parts.scheme}://{parts.netloc}"]
+        if parts.hostname in _LOOPBACK:
+            port = f":{parts.port}" if parts.port else ""
+            origins += [f"{parts.scheme}://{host}{port}" for host in ("localhost", "127.0.0.1", "[::1]")]
+        return tuple(dict.fromkeys(origins))
+
+    @property
+    def allowed_hosts(self) -> tuple[str, ...]:
+        return tuple(origin.split("://", 1)[1] for origin in self.allowed_origins)
 
     @property
     def cookie_secure(self) -> bool:

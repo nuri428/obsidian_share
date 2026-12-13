@@ -78,17 +78,21 @@ async def origin_guard(request: Request) -> None:
     come from our own origin. A missing Origin AND Referer is refused (browsers always send one)."""
     if request.method in SAFE_METHODS:
         return
-    allowed = _origin_of(admin_state(request).settings.base_url)
+    settings = admin_state(request).settings
+    allowed = settings.allowed_origins
     origin = request.headers.get("origin")
     referer = request.headers.get("referer")
     if origin is not None:
-        good = origin == allowed
+        good = origin in allowed
     elif referer is not None:
-        good = referer == allowed or referer.startswith(allowed + "/")
+        good = any(referer == each or referer.startswith(each + "/") for each in allowed)
     else:
         good = False
     if not good:
-        raise HTTPException(status_code=403, detail="요청의 출처가 올바르지 않습니다")
+        raise HTTPException(
+            status_code=403,
+            detail=f"요청의 출처가 올바르지 않습니다 (접속한 주소: {origin or referer or '알 수 없음'}, 허용된 주소: {allowed[0]}). 접속 주소와 BASE_URL이 같아야 합니다.",
+        )
 
 
 def check_csrf(session: SessionInfo, token: str) -> None:

@@ -86,7 +86,7 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
             status=runtime.status() if runtime else None, failure=registry.failures().get(slug),
             extra_warnings=warnings, credential_source=registry.credential_source(config, row.git_url),
             has_stored_credential=bool(row.credential_enc), is_admin=session.role == "admin",
-            is_default_vault=row.is_default, runtime_loaded=runtime is not None,
+            is_default_vault=row.is_default, multi_vault=state.site_store.multi_vault(), is_site_default=slug == registry.default_slug, runtime_loaded=runtime is not None,
         )
 
     # ---- list / create -------------------------------------------------------------------------------

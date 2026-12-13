@@ -88,6 +88,10 @@ class _Journal:
                 log.warning("rollback step failed", exc_info=True)
 
 
+_FORBIDDEN_NAME_CHARS = frozenset('<>:"|?*\\')
+_WINDOWS_RESERVED = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))})
+
+
 class NoteService:
     def __init__(self, registry: VaultRegistry, audit: AuditService) -> None:
         self._registry = registry
@@ -128,8 +132,15 @@ class NoteService:
         stem = PurePosixPath(rel).stem
         if any(ch in stem for ch in "|#^[]"):
             raise McpError("Note names may not contain | # ^ [ or ] (they break [[wikilinks]]). Choose a simpler file name.")
-        if "|" in rel:
-            raise McpError("Paths may not contain | (it splits a table cell that links to the note). Choose a simpler folder name.")
+        for segment in rel.split("/"):
+            bad = sorted({ch for ch in segment if ch in _FORBIDDEN_NAME_CHARS or ord(ch) < 32})
+            if bad:
+                shown = " ".join(repr(ch)[1:-1] for ch in bad)
+                raise McpError(f"Names may not contain {shown}: Windows checkouts and Obsidian reject them (and | splits a table cell that links to the note). Choose a simpler name.")
+            if segment != segment.strip() or segment.endswith("."):
+                raise McpError(f"A name may not start or end with a space, or end with a dot ({segment!r}): Windows checkouts reject it.")
+            if segment.split(".")[0].lower() in _WINDOWS_RESERVED:
+                raise McpError(f"{segment!r} is a reserved name on Windows. Choose another name.")
 
     @staticmethod
     def _record(runtime: VaultRuntime, rel: str) -> NoteRecord:
@@ -148,12 +159,13 @@ class NoteService:
             if runtime is None or not runtime.config.enabled:
                 continue
             status = runtime.status()
+            blocker = runtime.write_blocker()
             rows.append({
                 "slug": slug, "name": status.name, "notes": status.notes,
                 "kind": runtime.config.kind, "wiki_dir": runtime.config.wiki_dir if runtime.config.kind == "llm_wiki" else None,
                 "default": slug == self._registry.default_slug,
-                "writable": "write" in info.scopes and status.read_only_reason is None,
-                "read_only_reason": status.read_only_reason,
+                "writable": "write" in info.scopes and blocker is None,
+                "read_only_reason": blocker,
             })
         return {"vaults": rows}
 
@@ -238,6 +250,7 @@ class NoteService:
         runtime = self.runtime_for(info, vault, "read")
         status = runtime.status()
         sync = status.sync
+        blocker = runtime.write_blocker()
         return {
             "slug": status.slug, "name": status.name, "notes": status.notes,
             "kind": runtime.config.kind, "wiki_dir": runtime.config.wiki_dir if runtime.config.kind == "llm_wiki" else None,
@@ -246,7 +259,7 @@ class NoteService:
                 "private_tags": list(runtime.config.rules.private_tags),
                 "public_tags": list(runtime.config.rules.public_tags),
             },
-            "writable": status.read_only_reason is None, "read_only_reason": status.read_only_reason,
+            "writable": blocker is None, "read_only_reason": blocker,
             "warnings": list(status.warnings),
             "sync": None if sync is None else {
                 "state": sync.state, "last_error": sync.last_error,

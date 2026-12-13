@@ -1,5 +1,7 @@
 # obsidian-vault plugin
 
+> Unofficial. Not affiliated with, sponsored by or endorsed by Obsidian, Anthropic or OpenAI.
+
 Connects Claude Code or Codex to your own obsidian-share server.
 
 ## 1. Get a token
@@ -12,7 +14,9 @@ export OBSIDIAN_SHARE_URL="https://vault.example.com"     # no trailing slash
 export OBSIDIAN_SHARE_TOKEN="osk_..."
 claude --plugin-dir ./plugin                               # or install it from your marketplace
 ```
-The plugin registers the MCP server `obsidian` (tools appear as `obsidian_*`) and the skill `obsidian-vault`.
+The plugin registers the MCP server `obsidian` (tools appear as `obsidian_*`) and two skills: `obsidian-vault` (read, search and
+edit notes) and `llm-wiki` (maintain an LLM wiki: ingest sources, keep index and log, lint). Use `llm-wiki` only with a vault of kind
+*LLM 위키*: writing under its wiki folder publishes the page, which the skill explains.
 Without the plugin: `claude mcp add --transport http obsidian "$OBSIDIAN_SHARE_URL/mcp" --header "Authorization: Bearer $OBSIDIAN_SHARE_TOKEN"`.
 
 ## 3. Codex

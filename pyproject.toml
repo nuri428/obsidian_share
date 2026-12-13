@@ -1,28 +1,42 @@
 [project]
 name = "obsidian-share"
 version = "0.1.0"
-description = "Share a git-backed Obsidian vault as a public read-only web graph plus an authenticated MCP server."
+description = "Unofficial: share a git-backed Obsidian vault as a public read-only web graph plus an authenticated MCP server."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
-    "fastmcp>=2.0",
+    "fastmcp>=4.2",
     "sqlalchemy>=2.0",
-    "alembic>=1.13",
+    "alembic>=1.16",
     "jinja2>=3.1",
-    "markdown-it-py>=3.0",
-    "mdit-py-plugins>=0.4",
-    "nh3>=0.2",
+    "markdown-it-py>=4.0",
+    "mdit-py-plugins>=0.5",
+    "nh3>=0.3",
     "pygments>=2.18",
-    "argon2-cffi>=23.1",
-    "cryptography>=43",
+    "argon2-cffi>=25.1",
+    "cryptography>=45",
     "itsdangerous>=2.2",
-    "python-multipart>=0.0.12",
-    "pydantic-settings>=2.6",
-    "watchfiles>=0.24",
+    "python-multipart>=0.0.20",
+    "pydantic-settings>=2.10",
+    "watchfiles>=1.0",
     "pyyaml>=6.0",
 ]
+keywords = ["obsidian", "mcp", "markdown", "wiki", "git"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP :: WSGI :: Application",
+    "Topic :: Text Processing :: Markup :: Markdown",
+]
+
+[project.urls]
+Repository = "https://github.com/nuri428/obsidian_share"
 
 [project.scripts]
 obsidian-share = "obsidian_share.cli:main"

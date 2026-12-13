@@ -11,8 +11,9 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
+from obsidian_share.sync.gitcmd import GitError
 from obsidian_share.sync.loop import SyncLoop
-from obsidian_share.sync.repo import GitRepo, Identity
+from obsidian_share.sync.repo import GitRepo, Identity, RepoStateError
 from obsidian_share.sync.settings import SyncSettings, SyncStatus
 from obsidian_share.sync.watcher import TreeWatcher
 from obsidian_share.sync.worker import SyncWorker
@@ -22,7 +23,8 @@ from obsidian_share.vault.paths import ensure_note_path
 from obsidian_share.vault.visibility import PublishRules
 
 log = logging.getLogger(__name__)
-STOP_TIMEOUT = 30.0
+STOP_GRACE = 5.0  # how long a running sync may finish by itself
+STOP_TIMEOUT = 12.0  # then its git is stopped, and this is the limit for everything
 
 
 class ReadOnlyVaultError(Exception):
@@ -163,7 +165,14 @@ class VaultRuntime:
         await loop.stop()
         timed_out = False
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=STOP_TIMEOUT)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=STOP_GRACE)
+            except TimeoutError:
+                # a git command is still running (an unreachable remote can hold one for minutes): stop it, a
+                # container is killed ten seconds after SIGTERM and would leave index.lock behind
+                if self.worker is not None and (aborted := self.worker.repo.runner.abort_running()):
+                    log.warning("vault %s: stopped %d git command(s) still running at shutdown", self.config.slug, aborted)
+                await asyncio.wait_for(asyncio.shield(task), timeout=STOP_TIMEOUT - STOP_GRACE)
         except TimeoutError:
             timed_out = True
             task.cancel()
@@ -190,6 +199,22 @@ class VaultRuntime:
         watcher, self.watcher = self.watcher, None
         if watcher is not None:
             watcher.stop()
+
+    def write_blocker(self) -> str | None:
+        """Why a write would be refused right now, or None. ``read_only_reason`` only covers what is known at load
+        time; a repository can also be in a state (detached HEAD, a rebase in progress, a hostile config) where
+        every commit is refused, and reporting such a vault as writable sends an agent into errors."""
+        if self.read_only_reason:
+            return self.read_only_reason
+        if self.repo is None or self.worker is None:
+            return "이 볼트는 읽기 전용입니다"
+        try:
+            self.repo.ensure_writable()
+        except RepoStateError as exc:
+            return str(exc)
+        except GitError:
+            return "저장소 상태를 확인하지 못했습니다"
+        return None
 
     def status(self) -> RuntimeStatus:
         return RuntimeStatus(

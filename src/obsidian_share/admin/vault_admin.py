@@ -74,6 +74,7 @@ class VaultAdmin:
         try:
             await self.registry.add(config)
         except SourceError as exc:
+            self.registry.forget_failure(data.slug)  # nothing was created: it must not linger as "could not load"
             raise FormError([exc.public_message]) from None
         except ValueError:
             raise FormError([_DUPLICATE]) from None
@@ -98,7 +99,15 @@ class VaultAdmin:
         runtime = self.registry.get(data.slug)
         if runtime is None or runtime.worker is None:
             return "scaffold_skipped_read_only"
-        if runtime.index.snapshot().records():
+        # a repository without its first commit: only if the remote has no history either (else the root commit made
+        # here would be unrelated to it). Clone the remote instead.
+        if (
+            runtime.repo is not None
+            and not await asyncio.to_thread(self._has_commits, runtime)
+            and await asyncio.to_thread(runtime.worker.remote_has_history)
+        ):
+            return "scaffold_skipped_not_empty"
+        if any(record.path.lower() != "readme.md" for record in runtime.index.snapshot().records()):  # a fresh repo has one
             return "scaffold_skipped_not_empty"
         files = profile_for(data.kind).scaffold(wiki_dir=data.wiki_dir, private_tags=data.private_tags)
         # "no notes in the index" is not enough: a file the index skipped (too large, unreadable) or a path
@@ -140,6 +149,14 @@ class VaultAdmin:
             log.exception("vault %s: could not write the starter template", data.slug)
             return "scaffold_failed"
         return "scaffolded"
+
+    @staticmethod
+    def _has_commits(runtime: Any) -> bool:
+        try:
+            runtime.repo.head()
+        except Exception:  # noqa: BLE001 - an unborn branch (no first commit yet)
+            return False
+        return True
 
     def _insert(self, config: VaultConfig, data: CreateInput) -> None:
         row = Vault(
@@ -200,6 +217,14 @@ class VaultAdmin:
         source_changed = (new.local_path, new.git_url, new.branch, new.credential_db_value) != (
             old.local_path, old.git_url, old.branch, old.credential_db_value
         )
+        if new.git_url and (new.git_url != old.git_url or new.branch != old.branch):
+            ok, message = await asyncio.to_thread(self.registry.test_connection, new, new.git_url, new.branch)
+            if not ok:
+                raise FormError([message])
+            runtime = self.registry.get(slug)
+            if old.git_url and new.git_url != old.git_url and runtime is not None and runtime.repo is not None:
+                # the clone on disk still points at the old address: without this the vault would turn read-only
+                await asyncio.to_thread(runtime.repo.set_remote_url, new.git_url)
         if source_changed or self.registry.get(slug) is None:
             try:
                 await self.registry.replace(new, () if credential or clear_credential else warnings)
@@ -277,7 +302,18 @@ class VaultAdmin:
     async def sync_now(self, slug: str, *, actor: str, ip: str) -> str:
         runtime = self.registry.get(slug)
         if runtime is None:
-            raise KeyError(slug)
+            row = await asyncio.to_thread(self.row, slug)
+            if row is None or slug not in self.registry.failures():
+                raise KeyError(slug)
+            # it is in the database but could not be loaded (a missing directory, an unreachable clone source):
+            # try again now, so fixing the cause does not need a server restart
+            config, warnings = self.config_of(row)
+            try:
+                await self.registry.add(config, warnings)
+            except SourceError:
+                return "reload_failed"
+            self._audit(actor, "vault.reloaded", slug, ip)
+            return "reloaded"
         if runtime.worker is None:
             return "read_only"
         self._audit(actor, "vault.sync_requested", slug, ip)

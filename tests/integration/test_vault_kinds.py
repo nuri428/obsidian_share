@@ -272,3 +272,53 @@ def test_a_scaffold_write_that_fails_halfway_leaves_no_files_and_no_folders(tmp_
     assert res.status_code == 303 and "notice=created_scaffold_failed" in res.headers["location"]
     assert make_runner(tmp_path).run(path, "status", "--porcelain").stdout.strip() == ""
     assert not any((path / d).exists() for d in ("wiki", "raw", "SCHEMA.md")), "the first file and its folder are gone too"
+
+
+# --- a brand-new repository (0.1.0 acceptance review) ---------------------------------------------------------------------------------
+def fresh_repo(tmp_path: Path, name: str = "fresh", *, remote_history: bool = False) -> Path:
+    """A repository with NO commit yet, wired to a bare origin (which has history when asked)."""
+    import subprocess
+
+    bare = tmp_path / f"{name}-origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    if remote_history:
+        seed = tmp_path / f"{name}-seed"
+        subprocess.run(["git", "init", "-q", str(seed)], check=True)
+        subprocess.run(["git", "-C", str(seed), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+        (seed / "kept.md").write_text("# kept\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "history", "--no-verify"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", str(bare), "main"], check=True)
+    work = tmp_path / "vaults" / name
+    work.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    subprocess.run(["git", "-C", str(work), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+    subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True)
+    return work
+
+
+def test_a_vault_can_be_created_from_a_repository_without_any_commit_and_gets_its_starter_template(tmp_path):
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path)
+    res = con.create("fresh", path=work, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffolded" in res.headers["location"], res.headers.get("location")
+    assert make_runner(tmp_path).run(work, "log", "-1", "--format=%s").stdout.strip() == "chore: scaffold LLM wiki"
+
+
+def test_a_repository_without_commits_whose_remote_already_has_history_is_not_given_an_unrelated_root_commit(tmp_path):
+    tmp_path = tmp_path.resolve()
+    con = Console(tmp_path)
+    work = fresh_repo(tmp_path, remote_history=True)
+    res = con.create("fresh", path=work, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffold_skipped_not_empty" in res.headers["location"]
+    assert not (work / "wiki").exists() and not (work / "SCHEMA.md").exists()
+
+
+def test_a_fresh_repository_that_only_has_a_readme_still_gets_the_template(tmp_path):
+    con = Console(tmp_path)
+    path = git_vault(tmp_path, "readme", files={"README.md": "# A new repository\n"})
+    res = con.create("readme", path=path, scaffold="on", **WIKI)
+    assert res.status_code == 303 and "notice=created_scaffolded" in res.headers["location"]
+    assert (path / "README.md").read_text(encoding="utf-8") == "# A new repository\n", "the README is untouched"

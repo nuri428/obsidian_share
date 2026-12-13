@@ -323,3 +323,40 @@ def test_log_lines_never_contain_the_vault_path_or_secrets(env, runner, caplog, 
     with caplog.at_level("INFO", logger="obsidian_share.sync.worker"):
         env.worker.sync_once()
     assert str(tmp_path) not in " ".join(r.getMessage() for r in caplog.records)
+
+
+# --- commits made in the server's own working tree (a human resolving a conflict, a local `git commit`) ---------------------------
+def test_a_commit_made_directly_in_the_server_clone_reaches_the_index_at_the_next_sync(env, runner):
+    (env.path / "a.md").write_text(PUBLIC + "a2 changed by hand\n", encoding="utf-8")
+    (env.path / "b.md").write_text(PUBLIC + "brand new\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "a.md", "b.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "by hand", "--no-verify")
+    assert "a2 changed" not in env.index.get("a.md").text and env.index.get("b.md") is None, "premise: the index has not noticed"
+    env.worker.sync_once()
+    assert "a2 changed by hand" in env.index.get("a.md").text and env.index.get("b.md") is not None
+
+
+def test_a_conflict_resolved_by_hand_with_a_rebase_is_what_the_site_and_the_edit_check_see(env, plugin, runner):
+    runner.run(env.path, *IDENT, "config", "user.name", "me")
+    (env.path / "a.md").write_text(PUBLIC + "server side\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "a.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "server edit", "--no-verify")
+    commit_push(runner, plugin, "a.md", PUBLIC + "plugin side\n")
+    assert env.worker.sync_once().outcome in {"attention", "blocked", "error"}, "premise: a real conflict"
+    # the operator resolves it in the server clone, as the console tells them to
+    runner.run(env.path, "rebase", "--abort", check=False) if (env.path / ".git" / "rebase-merge").exists() else None
+    runner.run(env.path, "reset", "-q", "--hard", "origin/main", check=False)
+    (env.path / "a.md").write_text(PUBLIC + "merged by a human\n", encoding="utf-8")
+    runner.run(env.path, "add", "--", "a.md")
+    runner.run(env.path, *IDENT, "commit", "-qm", "resolve", "--no-verify")
+    env.worker.sync_once()
+    assert "merged by a human" in env.index.get("a.md").text, "the index follows the resolution (no restart needed)"
+
+
+def test_a_sync_without_any_new_commit_does_not_rescan(env, monkeypatch):
+    env.worker.sync_once()  # settle
+    calls = []
+    monkeypatch.setattr(env.index, "apply", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(env.index, "rebuild", lambda *a, **kw: calls.append("rebuild"))
+    env.worker.sync_once()
+    assert calls == [], "HEAD did not move: nothing to re-read"

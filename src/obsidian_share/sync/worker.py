@@ -144,6 +144,16 @@ class SyncWorker:
         self._op_lock.release()
         return True
 
+    def remote_has_history(self) -> bool:
+        """Fetch the branch; True if the remote already has commits on it. Used before the FIRST commit of a repository
+        that has none yet: with history on the remote, a root commit made here would be unrelated to it."""
+        with self._op_lock:
+            try:
+                self.repo.fetch(self._auth())
+            except GitError:
+                return False  # no remote, an unreachable one, or one that has no such branch yet: nothing to be unrelated to
+            return not self.repo._first_commit_is_safe()
+
     def _current_head(self) -> str | None:
         try:
             return self.repo.head()
@@ -233,10 +243,24 @@ class SyncWorker:
             if (report := self._pull_problem(pull)) is not None:
                 return report
             self._apply(pull)
+            self._follow_head()
             self._reindex_working_tree()
         if self.settings.auto_push and (report := self._push_with_retries(auth)) is not None:
             return report
         return self._finish("synced")
+
+    def _follow_head(self) -> None:
+        """Commits made in the server's own working tree (a human resolving a conflict with ``git rebase``, a
+        local ``git commit``) move HEAD without any pull reporting them: bring the index to the current HEAD.
+        A no-op when the pull already did (``_last_head`` is then HEAD)."""
+        head = self._current_head()
+        if head == self._last_head or head is None:
+            return
+        if self._last_head is None:
+            self.index.rebuild()
+        else:
+            self._apply_range(self._last_head, head)
+        self._last_head = head
 
     def _sync_external(self) -> SyncReport:
         """The server neither fetches nor pushes; it follows whatever HEAD and working tree the

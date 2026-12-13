@@ -18,12 +18,12 @@ TOKEN = "setup-token-0123456789abcdef"
 ORIGIN = "http://localhost:8000"
 
 
-def build(tmp_path: Path, **overrides) -> tuple[TestClient, AdminState]:
+def build(tmp_path: Path, peer: str = "testclient", **overrides) -> tuple[TestClient, AdminState]:
     settings = AppSettings(_env_file=None, secret_key=KEY, data_dir=tmp_path, setup_token=TOKEN, **overrides)
     upgrade(settings.db_url)
     state = AdminState.create(settings, site=SiteSettings)
     provider = StaticSiteProvider(vaults={}, default_slug="main", site=SiteSettings())
-    client = TestClient(create_app(provider, admin=state), base_url=settings.base_url, follow_redirects=False)
+    client = TestClient(create_app(provider, admin=state), base_url=settings.base_url, follow_redirects=False, client=(peer, 50000))
     return client, state
 
 
@@ -174,7 +174,7 @@ def test_forwarded_for_cannot_dodge_the_lock_unless_the_proxy_is_trusted(client)
 
 
 def test_trusted_proxy_forwarding_separates_clients(tmp_path):
-    client, _ = build(tmp_path, trusted_proxies="testclient,127.0.0.1")
+    client, _ = build(tmp_path, peer="10.9.9.9", trusted_proxies="10.9.9.9,127.0.0.1")
     do_setup(client)
 
     def attempt(password: str, ip: str):
@@ -287,3 +287,25 @@ def test_a_present_origin_wins_over_a_friendly_referer(client):
     data = {"csrf_token": csrf_of(client.get("/admin/login").text), "username": "nuri", "password": PW}
     res = client.post("/admin/login", data=data, headers={"Origin": "https://evil.example.com", "Referer": ORIGIN + "/admin/login"})
     assert res.status_code == 403
+
+
+def test_a_loopback_alias_of_the_base_url_is_an_allowed_origin_and_a_stranger_gets_a_message_naming_the_expectation(tmp_path):
+    client, _ = build(tmp_path)  # BASE_URL defaults to http://localhost:8000
+    page = client.get("/admin/login")
+    form = {"csrf_token": csrf_of(page.text), "username": "nobody", "password": "x" * 12}
+    alias = client.post("/admin/login", data=form, headers={"Origin": "http://127.0.0.1:8000"})
+    assert alias.status_code != 403, "the address a laptop user types is accepted"
+    stranger = client.post("/admin/login", data=form, headers={"Origin": "https://evil.example"})
+    assert stranger.status_code == 403
+    assert "http://localhost:8000" in stranger.text and "evil.example" in stranger.text and "BASE_URL" in stranger.text
+
+
+def test_a_browser_gets_an_error_page_and_a_program_gets_json_for_a_refused_console_request(tmp_path):
+    client, _ = build(tmp_path)
+    page = client.get("/admin/login")
+    form = {"csrf_token": csrf_of(page.text), "username": "nobody", "password": "x" * 12}
+    browser = client.post("/admin/login", data=form, headers={"Origin": "https://evil.example", "Accept": "text/html,application/xhtml+xml"})
+    assert browser.status_code == 403 and browser.headers["content-type"].startswith("text/html")
+    assert "요청을 처리하지 못했습니다 (403)" in browser.text and "BASE_URL" in browser.text and '"detail"' not in browser.text
+    program = client.post("/admin/login", data=form, headers={"Origin": "https://evil.example"})
+    assert program.status_code == 403 and "BASE_URL" in program.json()["detail"]

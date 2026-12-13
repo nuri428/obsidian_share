@@ -7,8 +7,11 @@ services:
     build: .
     image: obsidian-share:local
     restart: unless-stopped
+    init: true                            # a real PID 1: reaps git's helper processes and forwards SIGTERM
+    stop_grace_period: 30s                # the app stops its git commands within ~12 s; Docker's default is 10 s
     env_file: .env
     environment:
+      BASE_URL: https://${DOMAIN:?set DOMAIN in .env}   # always the address Caddy serves: a mismatch breaks the console
       DATA_DIR: /data
       VAULTS_ROOT: /vaults
       VAULT_PATH: /vaults/main            # an already-cloned vault, registered as "main" on first start
@@ -25,14 +28,16 @@ services:
     mem_limit: 1g                         # one hostile note must not take the whole host down with it
     pids_limit: 256
     cap_drop: [ALL]
-    cap_add: [CHOWN, SETUID, SETGID]      # exactly what the entrypoint needs before it drops root
+    # exactly what the entrypoint needs before it drops root. DAC_READ_SEARCH lets its `chown -R /data` descend into
+    # 0700 folders owned by the PREVIOUS uid when PUID/PGID are changed later.
+    cap_add: [CHOWN, SETUID, SETGID, DAC_READ_SEARCH]
     security_opt: ["no-new-privileges:true"]
     tmpfs: ["/tmp"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
       interval: 30s
       timeout: 5s
-      start_period: 20s
+      start_period: 60s                   # the server listens only after every vault has loaded (a clone can take a while)
       retries: 3
 
   caddy:

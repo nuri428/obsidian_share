@@ -114,16 +114,30 @@ def run_service(args: argparse.Namespace) -> None:
     loops live in this process."""
     import uvicorn
     from pydantic import ValidationError
+    from pydantic_settings.exceptions import SettingsError
 
     from obsidian_share.app_factory import create_production_app
     from obsidian_share.core.config import AppSettings
+    from obsidian_share.core.logging import configure_logging
+    from obsidian_share.db.migrate import DatabaseTooNewError
 
     try:
         settings = AppSettings()  # type: ignore[call-arg]
     except ValidationError as exc:
-        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        # the variable name as the operator writes it (SECRET_KEY), not the field path
+        problems = "; ".join(f"{str(e['loc'][0]).upper() if e['loc'] else 'settings'}: {e['msg']}" for e in exc.errors())
         raise SystemExit(f"invalid configuration: {problems}") from None
-    uvicorn.run(create_production_app(settings), host=args.host, port=args.port, workers=1)
+    except SettingsError as exc:
+        raise SystemExit(f"invalid configuration: {exc}") from None
+    configure_logging(settings.log_level)
+    try:
+        app = create_production_app(settings)
+    except DatabaseTooNewError as exc:
+        raise SystemExit(str(exc)) from None
+    # proxy_headers=False: uvicorn would otherwise believe X-Forwarded-For from 127.0.0.1 and overwrite the client
+    # address BEFORE the app sees it, which defeats TRUSTED_PROXIES (a visitor could forge any address and escape
+    # the login lockout and the rate limits). The app reads the header itself, only from configured proxies.
+    uvicorn.run(app, host=args.host, port=args.port, workers=1, proxy_headers=False, log_config=None)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -144,4 +158,4 @@ def main(argv: Sequence[str] | None = None) -> None:
         app = create_app(provider, lifespan_hooks=registry)
     else:
         app = create_app(build_provider(args))
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)

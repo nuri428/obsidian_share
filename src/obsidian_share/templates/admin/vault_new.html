@@ -35,7 +35,7 @@
     <label>로컬 경로 (절대 경로, 허용된 디렉터리 안)
       <input name="local_path" value="{{ v.local_path or '' }}" placeholder="/vaults/my-vault">
     </label>
-    <label>Git 저장소 주소 (https:// 또는 ssh)
+    <label>Git 저장소 주소 (https:// 주소만 지원합니다)
       <input name="git_url" value="{{ v.git_url or '' }}" placeholder="https://github.com/me/vault.git" autocomplete="off">
     </label>
     <label>브랜치 <input name="branch" value="{{ v.branch or 'main' }}" maxlength="100"></label>

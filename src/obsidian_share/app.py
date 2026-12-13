@@ -133,6 +133,13 @@ def create_app(
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
         path = request.url.path
+        if path.startswith("/admin") and "text/html" in request.headers.get("accept", ""):
+            # a browser that submitted a console form gets a page, not a bare JSON object
+            message = exc.detail if isinstance(exc.detail, str) else "요청을 처리할 수 없습니다"
+            return templates.TemplateResponse(
+                request, "admin/error.html", {"site": provider.site(), "status": exc.status_code, "message": message},
+                status_code=exc.status_code, headers=exc.headers,
+            )
         if exc.status_code == 404 and not _API_PATH.match(path):
             scoped = _VAULT_PREFIX.match(path)
             context = {
@@ -146,7 +153,7 @@ def create_app(
             return templates.TemplateResponse(request, "404.html", context, status_code=404)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
-    @app.get("/healthz", include_in_schema=False)
+    @app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)  # monitors and proxies probe with HEAD
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 

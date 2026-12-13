@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 
+from obsidian_share.core.version import PRODUCT_VERSION, render_fingerprint
 from obsidian_share.render.context import context_for
 from obsidian_share.render.markdown import IMAGE_EXTENSIONS, RenderResult, render_markdown
 from obsidian_share.vault.index import IndexSnapshot, NoteRecord
@@ -27,7 +28,7 @@ from obsidian_share.vault.walk import read_regular_file
 from obsidian_share.web.site import SiteProvider, SiteSettings, VaultView
 from obsidian_share.web.viewmodels import TreeNode, display_tags, note_meta, public_tree
 
-APP_VERSION = "1"
+APP_VERSION = f"{PRODUCT_VERSION}-{render_fingerprint()}"  # a deploy that changes the markup changes every ETag
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 RENDER_CACHE_SIZE = 256
 RENDER_CACHE_BYTES = 32 * 1024 * 1024
@@ -272,7 +273,7 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
     ) -> Response:
         scope = scope_of(request)
         snap = scope.snap
-        etag = make_etag(snap.public_fingerprint(), "graph", center or "", str(depth), scope.prefix)
+        etag = make_etag(snap.public_fingerprint(), "graph", center or "", str(depth), scope.prefix, APP_VERSION)
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
         data = (
@@ -328,9 +329,9 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
         return Response(content=read.data, media_type=media_type, headers=headers)
 
     for prefix in ("", "/v/{slug}"):
-        router.add_api_route(f"{prefix}/", home, methods=["GET"], include_in_schema=False)
-        router.add_api_route(f"{prefix}/n/{{path:path}}", note, methods=["GET"], include_in_schema=False)
-        router.add_api_route(f"{prefix}/api/graph", graph, methods=["GET"], include_in_schema=False)
-        router.add_api_route(f"{prefix}/api/search", search, methods=["GET"], include_in_schema=False)
-        router.add_api_route(f"{prefix}/assets/{{path:path}}", asset, methods=["GET"], include_in_schema=False)
+        router.add_api_route(f"{prefix}/", home, methods=["GET", "HEAD"], include_in_schema=False)
+        router.add_api_route(f"{prefix}/n/{{path:path}}", note, methods=["GET", "HEAD"], include_in_schema=False)
+        router.add_api_route(f"{prefix}/api/graph", graph, methods=["GET", "HEAD"], include_in_schema=False)
+        router.add_api_route(f"{prefix}/api/search", search, methods=["GET", "HEAD"], include_in_schema=False)
+        router.add_api_route(f"{prefix}/assets/{{path:path}}", asset, methods=["GET", "HEAD"], include_in_schema=False)
     return router

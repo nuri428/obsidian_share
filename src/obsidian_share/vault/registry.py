@@ -14,6 +14,7 @@ lock per working tree.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -144,7 +145,10 @@ class VaultRegistry:
             runner, source.root, branch=config.branch, remote=config.remote,
             expected_remote=pinned_remote, url_validator=self._url_validator, sync_settings=config.sync,
         )
-        head = repo.head() if (source.root / ".git").is_dir() else None  # read BEFORE building the index
+        head: str | None = None  # read BEFORE building the index; None for a repository without a first commit
+        if (source.root / ".git").is_dir():
+            with contextlib.suppress(GitError):
+                head = repo.head()
         index = VaultIndex.build(source.root, config.rules)
         worker = SyncWorker(
             repo, index, config.sync,
@@ -254,7 +258,11 @@ class VaultRegistry:
         elif self._started:
             runtime.start(self._executor)
 
-    def test_connection(self, config: VaultConfig, url: str) -> tuple[bool, str]:
+    def forget_failure(self, slug: str) -> None:
+        """A vault that was never created (the attempt failed) must not stay on the dashboard as "could not load"."""
+        self._failures.pop(slug, None)
+
+    def test_connection(self, config: VaultConfig, url: str, branch: str | None = None) -> tuple[bool, str]:
         """Blocking ``git ls-remote``. The message is deliberately generic: git's own error text
         would turn this button into a probe of internal hosts."""
         try:
@@ -269,8 +277,10 @@ class VaultRegistry:
             )
         except GitError:
             return False, "연결할 수 없습니다. 주소, 접근 토큰, 네트워크를 확인하세요."
-        heads = len([line for line in result.stdout.splitlines() if line.strip()])
-        return True, f"연결 성공 (브랜치 {heads}개)"
+        refs = [line.split("\t")[-1].strip() for line in result.stdout.splitlines() if line.strip()]
+        if branch and refs and f"refs/heads/{branch}" not in refs:
+            return False, f"연결은 되지만 원격에 '{branch}' 브랜치가 없습니다. 브랜치 이름을 확인하세요."
+        return True, f"연결 성공 (브랜치 {len(refs)}개)"
 
     def reconfigure(self, slug: str, sync: SyncSettings) -> None:
         """Hot-reload sync settings (interval, owner, retries) without touching the index."""

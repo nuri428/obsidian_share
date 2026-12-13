@@ -21,7 +21,7 @@ from pathlib import Path
 
 from obsidian_share.sync.adopt import AdoptionReport, inspect_repo
 from obsidian_share.sync.gitcmd import GitError, GitRunner
-from obsidian_share.sync.repo import RemoteAuth
+from obsidian_share.sync.repo import RemoteAuth, classify_remote_error
 from obsidian_share.vault.config import VaultConfig
 
 log = logging.getLogger(__name__)
@@ -87,9 +87,24 @@ def _clone(
             log.info("vault %s: another loader created %s first; using it", config.slug, dest.name)
     except GitError as exc:
         log.warning("clone of vault %s failed: %s", config.slug, exc.detail or exc.public_message)
-        raise SourceError(f"저장소를 복제하지 못했습니다 ({exc.public_message})") from None
+        raise SourceError(f"저장소를 복제하지 못했습니다: {describe_clone_failure(exc.detail or '', config.branch)}") from None
     finally:
         shutil.rmtree(staging, ignore_errors=True)  # a no-op once it was renamed away
+
+
+def describe_clone_failure(stderr: str, branch: str) -> str:
+    """What an operator can act on, from git's own words (which stay in the server log, never on the page)."""
+    text = stderr.lower()
+    if "remote branch" in text and "not found" in text:
+        return f"원격에 '{branch}' 브랜치가 없습니다. 브랜치 이름을 확인하세요"
+    if "repository not found" in text or "does not appear to be a git repository" in text or "not found" in text:
+        return "저장소를 찾을 수 없습니다. 주소를 확인하세요 (비공개 저장소라면 접근 토큰이 필요합니다)"
+    kind = classify_remote_error(stderr)
+    if kind == "auth":
+        return "인증에 실패했습니다. 접근 토큰이 맞는지, 그 토큰에 저장소 권한이 있는지 확인하세요"
+    if kind == "network":
+        return "원격 저장소에 연결할 수 없습니다. 주소와 서버의 네트워크를 확인하세요"
+    return "원인은 서버 로그에서 확인하세요"
 
 
 def resolve_source(

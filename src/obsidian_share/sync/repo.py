@@ -270,7 +270,7 @@ class GitRepo:
 
     def set_remote_url(self, url: str) -> None:
         """Change the remote only after the same validation an admin-entered URL gets."""
-        self._git("remote", "set-url", self.remote, validate_remote_url(url))
+        self._git("remote", "set-url", self.remote, (self._url_validator or validate_remote_url)(url))
         self._report_cache = None
         self.expected_remote = url
 
@@ -313,11 +313,17 @@ class GitRepo:
             problems.append(Problem("unborn", "브랜치에 아직 커밋이 없습니다"))
         return RepoState(branch, head, remote_url, tuple(problems))
 
+    def _first_commit_is_safe(self) -> bool:
+        """A branch without a commit may take its FIRST one only if there is no history to fetch: with a remote
+        branch already known, a root commit made here would be unrelated to it and the next pull would refuse."""
+        known = self._git("rev-parse", "-q", "--verify", self._remote_ref, check=False)
+        return known.returncode != 0
+
     def ensure_writable(self, *, ignore: Sequence[str] = ("locked", "no_remote")) -> RepoState:
         """Raise unless local writes are safe. A held lock is retried by the write itself, and a
         vault without a remote is a legitimate local-only vault."""
         state = self.preflight()
-        blocking = [p for p in state.problems if p.code not in ignore]
+        blocking = [p for p in state.problems if p.code not in ignore and not (p.code == "unborn" and self._first_commit_is_safe())]
         if blocking:
             raise RepoStateError(blocking)
         return state

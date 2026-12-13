@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,7 +157,11 @@ def validate_remote_url(url: str, *, allow_private_hosts: bool = False) -> str:
     Static checks cannot see what a DNS name resolves to, so deployments must also block
     private/metadata ranges at the network egress.
     """
-    _scheme, host = _parse_remote(url)
+    scheme, host = _parse_remote(url)
+    if scheme == "ssh":
+        # The runner has no ssh key and no known_hosts to offer, so an ssh remote could never authenticate, and git's
+        # own message would send the operator to the access token. Say so up front instead.
+        raise ValueError("ssh remotes are not supported yet: use the repository's https:// address with an access token (PAT)")
     _check_host(host, allow_private=allow_private_hosts)
     return url
 
@@ -254,6 +259,9 @@ class GitRunner:
         self._ssh_key = ssh_key
         self._known_hosts = known_hosts
         self._timeout = default_timeout
+        self._running: set[subprocess.Popen[str]] = set()
+        self._stopped: set[subprocess.Popen[str]] = set()  # the ones abort_running() signalled
+        self._running_lock = threading.Lock()
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._askpass = ensure_askpass(home / "askpass")
         self.git_version = _parse_version(self._version_text())
@@ -407,6 +415,8 @@ class GitRunner:
             )
         except OSError as exc:
             raise GitError("git could not be started", detail=redact(str(exc))) from None
+        with self._running_lock:
+            self._running.add(process)
         try:
             stdout, stderr = process.communicate(
                 input=input_text, timeout=self._timeout if timeout is None else timeout
@@ -414,7 +424,30 @@ class GitRunner:
         except subprocess.TimeoutExpired:
             _terminate_group(process)
             raise GitError("git command timed out") from None
+        finally:
+            with self._running_lock:
+                self._running.discard(process)
+                was_stopped = process in self._stopped
+                self._stopped.discard(process)
+        if was_stopped and process.returncode != 0:
+            raise GitError("git command was stopped because the server is shutting down")
         return stdout, stderr, process.returncode
+
+    def abort_running(self) -> int:
+        """Stop every git command in flight (SIGTERM to its process group): a shutdown must not wait out a
+        network timeout. Returns how many were signalled. The interrupted operation fails like any other
+        failed one: nothing is left half-applied that the next start cannot sort out."""
+        with self._running_lock:
+            processes = list(self._running)
+            self._stopped.update(processes)  # only these: the runner stays usable (a vault can be switched off and on)
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                # the child has not made its own process group yet (it was started a moment ago): signal it directly
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
+        return len(processes)
 
 
 def _terminate_group(process: subprocess.Popen[str]) -> None:

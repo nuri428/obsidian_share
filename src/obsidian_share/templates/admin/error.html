@@ -1,0 +1,9 @@
+{% extends "admin/base.html" %}
+{% block title %}오류 {{ status }}{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>요청을 처리하지 못했습니다 ({{ status }})</h1>
+  <p class="alert error" role="alert">{{ message }}</p>
+  <p><a class="btn" href="/admin/">관리 콘솔로 돌아가기</a></p>
+</section>
+{% endblock %}

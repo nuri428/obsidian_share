@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.18"
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --frozen
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Types
+        run: uv run pyright
+      - name: Tests
+        run: uv run pytest -o addopts= -n auto -q
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.18"
+      - name: The wheel carries the templates, static files and migrations
+        run: |
+          uv build --wheel
+          python3 - <<'PY'
+          import glob, zipfile
+          names = zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist()
+          for needed in ("obsidian_share/templates/base.html", "obsidian_share/static/css/base.css", "obsidian_share/db/migrations/env.py"):
+              assert needed in names, f"missing from the wheel: {needed}"
+          print(len(names), "files, all required data present")
+          PY
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (nothing is pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: obsidian-share:ci
+      - name: The container starts and answers /healthz
+        run: |
+          docker run -d --name app -p 8000:8000 \
+            -e SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+            -e BASE_URL=http://localhost:8000 obsidian-share:ci
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8000/healthz && exit 0
+            sleep 2
+          done
+          docker logs app
+          exit 1

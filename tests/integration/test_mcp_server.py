@@ -23,14 +23,14 @@ MOJIBAKE = re.compile(r"[ÃÂ][\x80-\xbf]|ë[\x80-\xbf´¸]|ì[\x80-\xbf]|í[\x8
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None, vault_form: dict[str, str] | None = None, **settings) -> None:
+    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None, vault_form: dict[str, str] | None = None, peer: str = "testclient", **settings) -> None:
         self.tmp = tmp_path
         self.con = Console(tmp_path, **settings)
         self.runner = make_runner(tmp_path)
         self.origin = make_origin(tmp_path, self.runner, seed or SEED)
         self.work = clone(tmp_path, self.runner, self.origin, "vaults/main")
         assert self.con.create("main", path=self.work, **(vault_form or {})).status_code == 303
-        self.client = TestClient(self.con.app, base_url=ORIGIN)
+        self.client = TestClient(self.con.app, base_url=ORIGIN, client=(peer, 50000))
         with self.con.state.sessions() as s:
             self.root_id = s.scalar(select(User.id).where(User.username_key == "root"))
 
@@ -632,3 +632,12 @@ def test_an_unreadable_note_cannot_be_read_over_mcp(h):
     assert "huge.md" in listing and listing["huge.md"]["visibility"]["public"] is False
     msg = h.fail(t, "obsidian_read_note", path="huge.md")
     assert "cannot be read" in msg and "oversize" in msg
+
+
+def test_the_mcp_server_reports_the_product_version_not_the_frameworks(tmp_path):
+    from obsidian_share.core.version import PRODUCT_VERSION
+
+    harness = Harness(tmp_path)
+    with harness.client:
+        result = harness.rpc(harness.token(), "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}).json()["result"]
+        assert result["serverInfo"]["version"] == PRODUCT_VERSION

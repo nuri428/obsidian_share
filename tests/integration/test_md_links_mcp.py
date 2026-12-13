@@ -157,8 +157,8 @@ def test_moving_a_note_into_the_folder_of_its_linkers_is_not_reported_as_a_failu
         assert harness.ok(t, "obsidian_read_note", path="wiki/x.md")["backlinks"] == ["wiki/l.md", "wiki/m.md"]
 
 
-@pytest.mark.parametrize("dst", ["wiki/re:view.md", "wiki/Q&A.md"])
-def test_a_name_with_a_colon_or_an_ampersand_keeps_its_links_working(tmp_path, dst):
+@pytest.mark.parametrize("dst", ["wiki/Q&A.md", "wiki/100%.md", "wiki/a (draft).md", "wiki/한글 이름.md"])
+def test_a_name_with_an_ampersand_a_percent_sign_parentheses_or_spaces_keeps_its_links_working(tmp_path, dst):
     seed = {"wiki/t.md": "# T\n", "wiki/l.md": "[x](t.md)\n"}
     with moved(tmp_path, seed, "wiki/t.md", dst) as (harness, t, out):
         assert out["links_updated"] == ["wiki/l.md"] and "links_not_updated" not in out
@@ -296,3 +296,16 @@ def test_moving_a_note_with_update_links_rewrites_only_what_the_page_shows(tmp_p
         content = harness.ok(t, "obsidian_read_note", path="b/New.md")["content"]
         assert content == MOVED_NOTE.replace("(other.md)", "(../a/other.md)").replace("see [[Old]] here", "see [[New]] here")
         assert "title: about [[Old]]" in content and "[[Old]] in a code sample" in content and "[[Old]] in a comment" in content
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["wiki/re:view.md", "wiki/what?.md", "wiki/a<b>.md", 'wiki/say "hi".md', "wiki/star*.md", "wiki/tab\there.md", "wiki/folder /x.md", "wiki/folder./x.md", "wiki/CON.md", "wiki/com1.txt.md", "con/x.md", "ar|ch/x.md"],
+)
+def test_names_that_windows_checkouts_or_obsidian_reject_are_refused_for_new_notes_and_moves(tmp_path, name):
+    harness = Harness(tmp_path, seed={"wiki/src.md": "# S\n"})
+    with harness.client:
+        t = harness.token()
+        assert harness.fail(t, "obsidian_create_note", path=name, content="# N\n"), name
+        assert harness.fail(t, "obsidian_move_note", src="wiki/src.md", dst=name, confirm_public=True), name
+        assert not (harness.work / name).exists()

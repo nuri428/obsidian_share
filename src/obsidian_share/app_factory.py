@@ -64,6 +64,10 @@ def bootstrap_from_environment(state: AdminState) -> None:
     with state.sessions() as session:
         if session.scalar(select(Vault.id).limit(1)) is not None:
             return
+        if not path.is_dir():
+            # registering it would make the mistake permanent: the bootstrap only runs while there is no vault
+            log.warning("VAULT_PATH=%s is not a directory: no vault was registered. Fix it and restart (or add one in the console)", path)
+            return
         session.add(Vault(slug=BOOTSTRAP_SLUG, name=path.name or BOOTSTRAP_SLUG, source_type="local", local_path=str(path.resolve()), is_default=True))
         session.commit()
 

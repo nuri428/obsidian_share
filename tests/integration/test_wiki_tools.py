@@ -249,3 +249,12 @@ def test_an_author_name_cannot_shift_the_fields_of_the_history(h):
     subprocess.run(["git", "-C", str(h.work), "commit", "-qm", "real subject", "--no-verify"], env=env, check=True)
     change = h.ok(t, "obsidian_recent_changes", limit=1)["changes"][0]
     assert change["message"] == "real subject" and change["date"].startswith("20") and change["author"] == evil
+
+
+def test_a_vault_whose_repository_would_refuse_every_write_is_not_reported_as_writable(h):
+    t = h.token(scopes=("read",))
+    assert h.ok(t, "obsidian_vault_status")["writable"] is True
+    h.git("checkout", "--detach")  # a detached HEAD: the server must not commit there
+    status = h.ok(t, "obsidian_vault_status")
+    assert status["writable"] is False and status["read_only_reason"], status
+    assert h.ok(t, "obsidian_list_vaults")["vaults"][0]["writable"] is False

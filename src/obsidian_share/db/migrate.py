@@ -53,14 +53,40 @@ def _backup_sqlite(source: Path, target: Path) -> None:
     src.close()
 
 
+class DatabaseTooNewError(RuntimeError):
+    """The database was written by a newer version of this software (an older image was started on it)."""
+
+
+MAX_BACKUPS = 5
+
+
+def _knows(revision: str) -> bool:
+    try:
+        return ScriptDirectory.from_config(_config("sqlite://")).get_revision(revision) is not None
+    except Exception:  # noqa: BLE001 - alembic raises several types for an unknown revision
+        return False
+
+
 def upgrade(url: str) -> None:
     """Bring the database to the latest revision. An existing database that is not already
-    current is copied to ``<db>.bak-<revision>-<time>`` first, so a bad migration can be undone."""
+    current is copied to ``<db>.bak-<revision>-<time>`` first (once per revision, the newest
+    ``MAX_BACKUPS`` are kept), so a bad migration can be undone. A database that is NEWER than this
+    software is refused before anything is written: an older image started on it would otherwise
+    back it up again at every restart of a crash loop."""
     file = _database_file(url)
     if file is not None and file.exists() and file.stat().st_size > 0:
         current = current_revision(url)
+        if current is not None and not _knows(current):
+            raise DatabaseTooNewError(
+                f"the database is at revision {current}, which this version ({head_revision()}) does not know: it was written "
+                f"by a NEWER release. Start the newer release again, or restore a backup (<db>.bak-*) and keep it"
+            )
         if current != head_revision():
-            backup = file.with_name(f"{file.name}.bak-{current or 'unversioned'}-{int(time.time())}")
-            _backup_sqlite(file, backup)
-            log.info("database backed up to %s before migrating", backup.name)
+            label = current or "unversioned"
+            if not any(file.parent.glob(f"{file.name}.bak-{label}-*")):
+                backup = file.with_name(f"{file.name}.bak-{label}-{int(time.time())}")
+                _backup_sqlite(file, backup)
+                log.info("database backed up to %s before migrating", backup.name)
+            for stale in sorted(file.parent.glob(f"{file.name}.bak-*"), key=lambda p: p.stat().st_mtime, reverse=True)[MAX_BACKUPS:]:
+                stale.unlink(missing_ok=True)
     command.upgrade(_config(url), "head")

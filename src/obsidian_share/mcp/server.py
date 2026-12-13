@@ -14,7 +14,6 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -28,6 +27,7 @@ from obsidian_share.admin.audit import AuditService
 from obsidian_share.admin.state import AdminState
 from obsidian_share.admin.tokens import TokenInfo, TokenService
 from obsidian_share.core.ratelimit import RateLimits
+from obsidian_share.core.version import PRODUCT_VERSION
 from obsidian_share.mcp.auth import TokenAuth, token_info_from
 from obsidian_share.mcp.notes import NoteWriteError
 from obsidian_share.mcp.service import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, McpError, NoteService
@@ -125,7 +125,7 @@ def build_mcp(
             return guarded
 
         return decorate
-    mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, auth=TokenAuth(tokens), mask_error_details=True)
+    mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, version=PRODUCT_VERSION, auth=TokenAuth(tokens), mask_error_details=True)
 
     @mcp.tool(name="obsidian_list_vaults", annotations=READ)
     @limited("read")
@@ -336,10 +336,9 @@ class _McpGate:
 
 def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry, limits: RateLimits | None = None) -> None:
     mcp = build_mcp(state.tokens, registry, state.audit, limits)
-    base = urlsplit(state.settings.base_url)
     mcp_app = mcp.http_app(
         path=MCP_PATH, json_response=True, stateless_http=True, host_origin_protection=True,
-        allowed_hosts=[base.netloc], allowed_origins=[f"{base.scheme}://{base.netloc}"],
+        allowed_hosts=list(state.settings.allowed_hosts), allowed_origins=list(state.settings.allowed_origins),
         max_request_body_size=MAX_MCP_BODY,
     )
     inner = app.router.lifespan_context

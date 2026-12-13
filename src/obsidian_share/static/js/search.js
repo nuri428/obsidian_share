@@ -6,6 +6,16 @@
 
   function clear() { list.replaceChildren(); list.hidden = true; }
 
+  function notice(text) {
+    list.replaceChildren();
+    var li = document.createElement("li");
+    li.className = "muted small";
+    li.style.padding = ".4rem .5rem";
+    li.textContent = text;
+    list.appendChild(li);
+    list.hidden = false;
+  }
+
   function render(results) {
     list.replaceChildren();
     results.forEach(function (hit) {
@@ -37,10 +47,14 @@
     timer = setTimeout(function () {
       var mine = ++seq;
       fetch(input.dataset.endpoint + "?q=" + encodeURIComponent(q) + "&limit=10")
-        .then(function (r) { return r.json(); })
-        .then(function (data) { if (mine === seq) render(data.results); })
-        .catch(clear);
-    }, 200);
+        .then(function (r) {
+          if (r.status === 429) { if (mine === seq) notice("검색 요청이 너무 많습니다. 잠시 뒤에 다시 시도하세요."); return null; }
+          if (!r.ok) { if (mine === seq) notice("검색할 수 없습니다. 잠시 뒤에 다시 시도하세요."); return null; }
+          return r.json();
+        })
+        .then(function (data) { if (data && mine === seq) render(data.results); })
+        .catch(function () { notice("검색할 수 없습니다. 연결을 확인하세요."); });
+    }, 350);
   });
   document.addEventListener("click", function (e) { if (!list.contains(e.target) && e.target !== input) clear(); });
   input.addEventListener("keydown", function (e) { if (e.key === "Escape") { clear(); input.blur(); } });

@@ -23,9 +23,6 @@ from obsidian_share.sync.gitcmd import (
 VALID = [
     "https://github.com/nuri428/obsidian_share.git",
     "https://git.example.com:8443/team/vault.git",
-    "ssh://git@github.com/nuri428/x.git",
-    "ssh://git@git.example.com:2222/x.git",
-    "git@github.com:nuri428/x.git",
 ]
 INVALID = [
     "",
@@ -399,3 +396,11 @@ def test_raw_runs_do_not_add_neutralising_flags(tmp_path, runner):
 
 def test_python_is_available_for_the_askpass_wrapper():
     assert Path(sys.executable).exists()
+
+
+@pytest.mark.parametrize("url", ["ssh://git@github.com/nuri428/x.git", "ssh://git@git.example.com:2222/x.git", "git@github.com:nuri428/x.git"])
+def test_ssh_remotes_are_refused_with_an_explanation_because_they_could_never_authenticate(url):
+    """The runner has no key and no known_hosts to offer: accepting an ssh remote would only fail later, with a
+    message about the access token."""
+    with pytest.raises(ValueError, match="https://.*access token"):
+        validate_remote_url(url)

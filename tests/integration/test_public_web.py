@@ -217,3 +217,24 @@ def test_slug_routes_exist_only_while_multi_vault_is_on(vault_root):
     assert off.get("/").status_code == 200 and off.get("/n/Home").status_code == 200, "the default aliases keep working"
     on = make_client(vault_root, multi=True)
     assert on.get("/v/main/n/Home").status_code == 200 and on.get("/v/main/api/graph").status_code == 200
+
+
+def test_head_requests_are_answered_like_get_without_a_body_on_the_public_site_and_healthz(client):
+    for path in ("/", "/api/graph", "/healthz"):
+        got, head = client.get(path), client.head(path)
+        assert head.status_code == got.status_code == 200, path
+        assert head.content == b"", path
+    assert client.head("/n/does-not-exist").status_code == 404
+
+
+def test_a_deployment_that_changes_the_markup_changes_every_etag_so_no_browser_keeps_the_old_page(client, monkeypatch):
+    from obsidian_share.core.version import PRODUCT_VERSION
+    from obsidian_share.web import public
+
+    assert public.APP_VERSION.startswith(PRODUCT_VERSION), "the page version includes the product version"
+    note, graph = client.get("/n/Home"), client.get("/api/graph")
+    assert client.get("/n/Home", headers={"If-None-Match": note.headers["etag"]}).status_code == 304
+    assert client.get("/api/graph", headers={"If-None-Match": graph.headers["etag"]}).status_code == 304
+    monkeypatch.setattr(public, "APP_VERSION", "a-newer-deployment")
+    assert client.get("/n/Home", headers={"If-None-Match": note.headers["etag"]}).status_code == 200, "an old ETag no longer matches"
+    assert client.get("/api/graph", headers={"If-None-Match": graph.headers["etag"]}).status_code == 200, "the graph is versioned too"

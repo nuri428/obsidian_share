@@ -14,7 +14,7 @@
   {% elif status %}
     <table class="table small">
       <tr><th>노트 수</th><td>{{ status.notes }}</td></tr>
-      <tr><th>공개 사이트</th><td>{{ '공개 중' if row.enabled else '숨김' }}{% if is_default_vault %} · 기본 볼트{% endif %}</td></tr>
+      <tr><th>공개 사이트</th><td>{{ '공개 중' if row.enabled else '숨김' }}{% if is_default_vault %} · 기본 볼트{% endif %}{% if row.enabled and not is_site_default and not multi_vault %}<br><span class="muted small">다중 볼트 모드가 꺼져 있어 사이트에는 기본 볼트만 보입니다. 이 볼트(<code>/v/{{ row.slug }}/</code>)를 보이려면 <a href="/admin/theme">테마 설정</a>에서 다중 볼트 모드를 켜세요.</span>{% endif %}</td></tr>
       <tr><th>동기화</th><td>
         {% if status.read_only_reason %}<span class="badge warn">읽기 전용</span> {{ status.read_only_reason }}
         {% elif status.sync %}<span class="badge {{ 'ok' if status.sync.state in ('ok', 'idle') else 'warn' }}">{{ status.sync.state }}</span>

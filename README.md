@@ -1,5 +1,7 @@
 # obsidian-share
 
+> **비공식 프로젝트입니다.** Obsidian, Claude, Codex, GitHub 등 이 문서에 나오는 제품 이름은 각 소유자의 것이며, 이 프로젝트는 그 어느 쪽과도 제휴·후원·승인 관계가 없습니다. "Obsidian 볼트"는 Obsidian 앱이 쓰는 Markdown 폴더 형식을 가리킬 뿐입니다.
+
 Git으로 관리되는 **Obsidian 볼트**를 한 곳에서 공유합니다.
 
 - **방문자**: 고정 주소의 웹사이트에서 **그래프 뷰와 Markdown 렌더링 노트**를 읽기 전용으로 봅니다. 공개로 지정한 노트만 보입니다.
@@ -21,11 +23,12 @@ uv sync
 export SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
 export SETUP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
 export VAULT_PATH=~/Obsidian/MyVault          # 이미 clone된 볼트: 다시 clone하지 않고 그대로 씁니다
-export VAULTS_ROOT=~/Obsidian                 # 콘솔에서 고를 수 있는 볼트의 허용 루트
-uv run obsidian-share run                      # http://127.0.0.1:8000
+export VAULTS_ROOT=~/Obsidian                 # 콘솔에서 고를 수 있는 볼트의 허용 루트 (계속 설정해 두세요: 지우면 그 경로의 볼트를 못 불러옵니다)
+export BASE_URL=http://localhost:8000          # 브라우저에 입력하는 주소와 같아야 합니다 (localhost와 127.0.0.1은 둘 다 됩니다)
+uv run obsidian-share run                      # http://localhost:8000
 ```
 
-1. `http://127.0.0.1:8000/admin/setup`에서 `SETUP_TOKEN`과 함께 **첫 관리자**를 만듭니다. 이후 `SETUP_TOKEN`은 지워도 됩니다.
+1. `http://localhost:8000/admin/setup`에서 `SETUP_TOKEN`과 함께 **첫 관리자**를 만듭니다. 이후 `SETUP_TOKEN`은 지워도 됩니다.
 2. 콘솔에서 볼트, 공개 규칙, 테마를 확인합니다. **기본 정책은 opt-in**이라, 노트에 `publish: true`(또는 `#public`)를 써야 공개됩니다.
 3. **MCP 토큰** 메뉴에서 토큰을 만들면 Claude/Codex 설정이 채워진 상태로 한 번만 표시됩니다.
 
@@ -39,8 +42,10 @@ docker compose up -d --build
 - **Caddy**가 80/443에서 HTTPS 인증서를 자동 발급하고 앱으로 프록시합니다. 앱 포트는 밖으로 열리지 않습니다.
 - 이미 clone된 볼트는 `HOST_VAULT_DIR`로 마운트됩니다(`/vaults/main`, 첫 실행에 기본 볼트로 자동 등록). `PUID/PGID`를 그 폴더 소유자와 맞추면 git의 `dubious ownership` 오류가 없습니다.
 - 앱 컨테이너는 root로 시작해 uid만 맞춘 뒤 **권한을 내립니다**(`gosu`). `cap_drop: ALL`(필요한 3개만 추가), `no-new-privileges`가 적용됩니다.
-- **PAT**: 콘솔에 입력하면 암호화되어 DB에 저장됩니다. Docker secret으로 주려면 `secrets/git_pat_<볼트 slug>`를 만들고
+- **Git 원격은 `https://` 주소만 지원합니다**(접근 토큰 PAT 사용). `git@github.com:...` 같은 ssh 주소는 서버에 키와 known_hosts를 줄 방법이 아직 없어서 인증할 수 없습니다. 이미 ssh로 clone한 폴더를 마운트했다면 `git remote set-url origin https://github.com/OWNER/REPO.git`로 바꿔 주세요. 콘솔은 ssh 주소를 입력 단계에서 거절합니다.
+- **PAT**: 콘솔에 입력하면 암호화되어 DB에 저장됩니다. Docker secret으로 주려면 `secrets/git_pat_main.txt`(볼트 slug가 `main`일 때. 다른 slug는 `docker-compose.pat.yml`을 복사해 파일 이름을 바꾸세요)를 만들고
   `docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d` 로 실행하세요. 우선순위는 **secret 파일 > 환경변수(`GIT_PAT_<SLUG>`) > 콘솔 값**이며, PAT는 URL이나 `.git/config`에 저장되지 않습니다.
+- `BASE_URL`은 compose가 `https://${DOMAIN}`으로 정해 줍니다(`.env`에는 `DOMAIN`만 맞으면 됩니다). 앱 컨테이너는 `init`과 `stop_grace_period: 30s`로 종료 신호를 받아, 진행 중인 git 명령을 약 12초 안에 멈추고 끝납니다.
 - `/admin`을 사내망으로만 열고 싶으면 `Caddyfile`의 주석 처리된 `@console`/`@outsiders` 블록을 켜세요.
 
 ## 설정 (환경변수)
@@ -48,12 +53,14 @@ docker compose up -d --build
 | 변수 | 필수 | 설명 |
 |---|---|---|
 | `SECRET_KEY` | ✅ | 32자 이상 무작위. 로그인 토큰 서명과 저장된 git 자격증명 암호화에 쓰입니다. 바꾸면 저장된 자격증명을 못 읽으니 `SECRET_KEY_PREVIOUS`(JSON 목록)로 교체하세요 |
-| `BASE_URL` | ✅ | 공개 주소. `https://`이면 Secure 쿠키(`__Host-`)가 켜지고, MCP의 Host/Origin 검증 기준이 됩니다 |
+| `BASE_URL` | | 공개 주소(기본 `http://localhost:8000`). **브라우저에 입력하는 주소와 같아야 합니다**: 다른 주소에서 오는 콘솔 요청은 403입니다(`localhost`이면 `127.0.0.1`도 허용). `https://`이면 Secure 쿠키(`__Host-`)가 켜지고, MCP의 Host/Origin 검증 기준이 됩니다. compose에서는 `DOMAIN`으로 자동 설정됩니다 |
 | `SETUP_TOKEN` | 첫 실행 | 16자 이상. `/admin/setup`을 열어 첫 관리자를 만듭니다. 비어 있으면 설정은 닫혀 있습니다 |
 | `DATA_DIR` | | `app.db`, 키, git 홈, 콘솔에서 clone한 볼트 (기본 `./data`) |
 | `VAULTS_ROOT` | | 콘솔에서 기존 경로를 고를 수 있는 허용 루트 |
 | `VAULT_PATH` | | 첫 실행에 `main` 볼트로 자동 등록할 경로 |
-| `TRUSTED_PROXIES` | | 쉼표로 구분한 IP/CIDR. 여기에 속한 프록시가 보낸 `X-Forwarded-For`만 믿습니다 |
+| `TRUSTED_PROXIES` | | 쉼표로 구분한 **IP 또는 CIDR**(호스트 이름은 거절됩니다). 여기에 속한 프록시가 보낸 `X-Forwarded-For`만 믿습니다. uvicorn 자체의 프록시 헤더 처리는 꺼져 있습니다 |
+| `LOG_LEVEL` | | `DEBUG` / `INFO`(기본) / `WARNING` / `ERROR`. 모든 줄에 시각, 수준, 로거 이름이 붙습니다 |
+| `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | | git에 그대로 전달됩니다(사내 프록시, 사설 인증서) |
 | `GIT_PAT`, `GIT_PAT_ALLOWED_HOSTS` | | 모든 볼트에 쓰는 토큰. 목록에 있는 호스트로만 전달되고, 목록이 없으면 쓰지 않습니다 |
 | `RATE_LIMIT_PUBLIC_PER_MINUTE` | | 공개 사이트 페이지·그래프 API, **클라이언트 주소당** 분당 요청 수 (기본 240) |
 | `RATE_LIMIT_SEARCH_PER_MINUTE` | | `/api/search`, 클라이언트 주소당 (기본 30) |
@@ -150,7 +157,10 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 | `obsidian_read_note` | read | 본문, frontmatter, `sha`, 공개 판정, 링크/백링크 |
 | `obsidian_search_notes` | read | 공개/비공개 **전체** 검색 |
 | `obsidian_get_links` | read | 링크 그래프 |
-| `obsidian_vault_status` | read | 동기화 상태 |
+| `obsidian_vault_status` | read | 동기화 상태, 볼트 종류, **쓰기가 거절될 상태인지(`writable`)**, `publication`(웹이 공개하는 범위) |
+| `obsidian_recent_changes` | read | 노트를 바꾼 최근 git 커밋과 파일별 공개 여부 |
+| `obsidian_note_history` | read | 한 노트의 커밋 이력(이름 변경 추적) |
+| `obsidian_lint` | read | 고아·깨진 링크·`sources` 누락·공개/비공개 경계 점검 |
 | `obsidian_create_note` | write | 새 노트 (덮어쓰지 않음) |
 | `obsidian_update_note` | write | `expected_sha`로 낙관적 동시성 제어 |
 | `obsidian_append_to_note` | write | 끝 또는 헤딩 아래에 추가 |
@@ -172,7 +182,17 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 
 ## 운영
 - **프로세스는 하나**여야 합니다(`workers=1`). 인덱스, 동기화 루프, push 지연이 프로세스 안에 있습니다.
-- **백업**: `DATA_DIR`의 `app.db`와 `keys/`. 스키마 마이그레이션은 시작할 때 자동 실행되고, 실행 전에 `app.db.bak-*`을 만듭니다.
+- **백업**: 세 가지입니다.
+  1. **`.env`**(특히 `SECRET_KEY`). 저장된 접근 토큰의 암호화 키가 여기서 나옵니다. 잃으면 저장된 PAT는 복구할 수 없고 다시 입력해야 합니다.
+  2. **`app.db`**. 실행 중에 파일을 그냥 복사하면 WAL의 최근 쓰기를 놓칠 수 있으니 `sqlite3 data/app.db ".backup app.db.copy"`를 쓰거나 서버를 멈춘 뒤 복사하세요.
+  3. **콘솔에서 clone한 볼트**(`DATA_DIR/vaults/<slug>`). 원격에서 다시 받을 수 있지만 아직 push하지 않은 커밋은 여기에만 있습니다. `HOST_VAULT_DIR`로 마운트한 볼트는 호스트의 폴더가 원본입니다.
+  - **복원**: 서버를 멈추고 같은 `SECRET_KEY`로 `app.db`를 되돌린 뒤 시작합니다.
+  - **업그레이드와 되돌리기**: 스키마 마이그레이션은 시작할 때 자동 실행되고, 리비전이 바뀌면 `app.db.bak-<리비전>-<시각>`을 **한 번** 만듭니다(최근 5개만 유지). 새 버전을 실행한 DB에 **옛 버전**을 시작하면 "NEWER release"라는 메시지로 멈춥니다. 이때는 새 버전으로 돌아가거나, 업그레이드 전 백업(`app.db.bak-*`)을 `app.db`로 복원하세요.
+- **충돌 복구**: 같은 노트를 원격과 MCP가 동시에 고치면 동기화가 `attention`("git에서 직접 해결")이 됩니다. 서버의 clone(`DATA_DIR/vaults/<slug>` 또는 마운트한 폴더)에서 `git pull --rebase`로 합치고 해결한 뒤 `git rebase --continue`를 하면, **다음 동기화(또는 "지금 동기화")에서 서버가 새 HEAD를 색인**해 사이트와 MCP가 해결된 내용을 보여 줍니다. 재시작은 필요 없습니다.
+- **다중 볼트**: 사이트는 기본적으로 **기본 볼트 하나만** 보여 줍니다. 두 번째 볼트는 관리 → 테마에서 **"다중 볼트 모드"**를 켜면 `/v/<slug>/` 주소로 보입니다(볼트 상세 화면에 안내가 나옵니다).
+- **종료**: SIGTERM을 받으면 진행 중인 git 명령을 약 5초 기다린 뒤 멈추고(미완료 push는 다음 시작에 다시 시도) 끝납니다. 컨테이너 종료 대기(`stop_grace_period`)는 30초입니다.
+- **볼트를 불러오지 못했을 때**: 경로가 사라졌거나 원격에 닿지 않아 시작할 때 못 불러온 볼트는 볼트 상세의 **"지금 동기화"**를 누르면 다시 불러옵니다(원인을 고친 뒤). 재시작은 필요 없습니다.
+- **새 볼트의 이름**: Windows와 Obsidian이 거부하는 이름(`: ? * < > " |`, 끝의 공백·점, `CON` 같은 예약어)은 MCP가 만들기·이동 단계에서 거절합니다.
 - **보안 모델**: 관리자 계정만 존재하고 웹 열람은 항상 익명입니다. 로그인은 사용자명+IP로 지수 백오프, 세션은 서버 측에서 즉시 무효화할 수 있고, 모든 POST에 CSRF 토큰과 Origin 검사가 적용됩니다. MCP에는 CORS가 없고 Host/Origin을 `BASE_URL`과 대조합니다.
 
 ## 개발
@@ -185,3 +205,7 @@ uv run pyright               # 타입 검사 (standard 모드, 설정은 pyproje
 ```
 타입 검사가 잡는 대표적인 실수는 `float`로 선언된 시각을 `datetime`처럼 쓰는 것입니다(MCP `vault_status`가 실제로 그랬습니다). 외부 라이브러리의 스텁이 부정확한 곳(예: SQLAlchemy `Result.rowcount`, markdown-it의 `renderer.rules`)은 코드에 이유와 함께 한 곳으로 모아 처리했습니다. 신뢰할 수 없는 입력의 경계에서 하는 방어적 검사(`isinstance`, `None` 비교)는 일부러 남겼습니다.
 `evals/`에는 MCP용 평가 세트(픽스처 볼트 + 질문 10개)가 있고, 정답은 테스트가 읽기 툴만으로 다시 계산해 검증합니다.
+
+## 라이선스
+
+[MIT License](LICENSE). 저장소에 포함된 서드파티 코드(그래프 라이브러리 `force-graph`와 그 구성요소)의 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다. 의존하는 Python 패키지는 모두 허용적 라이선스(MIT, BSD, Apache-2.0, ISC 등)이며 GPL 계열은 없습니다.

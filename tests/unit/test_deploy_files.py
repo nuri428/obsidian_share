@@ -58,13 +58,22 @@ def compose():
 def test_the_app_is_only_reachable_through_caddy_and_runs_hardened(compose):
     app, caddy = compose["services"]["app"], compose["services"]["caddy"]
     assert "ports" not in app and "expose" not in app
-    assert app["cap_drop"] == ["ALL"] and set(app["cap_add"]) == {"CHOWN", "SETUID", "SETGID"}
+    assert app["cap_drop"] == ["ALL"] and set(app["cap_add"]) == {"CHOWN", "SETUID", "SETGID", "DAC_READ_SEARCH"}
     assert "no-new-privileges:true" in app["security_opt"] and "no-new-privileges:true" in caddy["security_opt"]
     assert caddy["cap_drop"] == ["ALL"] and caddy["cap_add"] == ["NET_BIND_SERVICE"]
     assert app["env_file"] == ".env"
     assert app["environment"]["TRUSTED_PROXIES"] == "172.30.0.2", "trust Caddy's address only, not the whole bridge"
     assert app["mem_limit"] and app["pids_limit"], "an unbounded container turns one bad note into a host-wide OOM"
     assert caddy["networks"]["app-net"]["ipv4_address"] == "172.30.0.2"
+
+
+def test_the_app_can_be_stopped_cleanly_and_is_told_the_address_caddy_serves(compose):
+    app = compose["services"]["app"]
+    assert app["init"] is True, "a real PID 1 reaps git's helpers and forwards SIGTERM"
+    assert int(str(app["stop_grace_period"]).rstrip("s")) >= 30, "longer than the app's own shutdown (about 12 s), shorter than a hung deploy"
+    assert app["environment"]["BASE_URL"] == "https://${DOMAIN:?set DOMAIN in .env}", "BASE_URL follows DOMAIN: they cannot disagree"
+    assert str(app["healthcheck"]["start_period"]) in {"60s", "90s", "120s"}, "vaults load before the server listens"
+    assert "uv:0.9.18" in (ROOT / "Dockerfile").read_text(), "the build tool is pinned to a patch version"
     subnet = compose["networks"]["app-net"]["ipam"]["config"][0]["subnet"]
     assert subnet == "172.30.0.0/24" and app["networks"]["app-net"]["ipv4_address"].startswith("172.30.0.")
 
