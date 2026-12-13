@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from obsidian_share.sync.adopt import ConfigReport, config_report
 from obsidian_share.sync.credentials import Credential
@@ -404,6 +405,77 @@ class GitRepo:
             retry_lock=True,
         )
         return self.head()
+
+    _RECORD = "\x1e"
+    _FIELD = "\x1f"
+    MAX_HISTORY_FILES = 50
+
+    def recent_changes(self, limit: int, folder: str = "") -> list[dict[str, Any]]:
+        """The latest commits that touched notes (newest first), each with the note files it changed.
+        ``folder`` limits the commits to a vault folder. Read-only; an empty or unborn repository gives []."""
+        args = [
+            "-c", "core.quotepath=off", "log", f"-n{min(limit * 4, 400)}", "--no-merges", "--no-renames", "--name-status",
+            f"--format={self._RECORD}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s",
+        ]
+        if folder:
+            args += ["--", normalize_rel(folder)]
+        try:
+            out = self._git(*args).stdout
+        except GitError:
+            return []  # no commits yet
+        changes: list[dict[str, Any]] = []
+        for chunk in out.split(self._RECORD)[1:]:
+            header, _, body = chunk.partition("\n")
+            commit, author, date, message = (header.split(self._FIELD) + ["", "", "", ""])[:4]
+            files = []
+            for line in body.splitlines():
+                status, _, path = line.partition("\t")
+                if status and path.lower().endswith(".md") and self._safe(path):
+                    files.append({"status": status[:1], "path": path})
+            if files:
+                shown = files[: self.MAX_HISTORY_FILES]
+                changes.append({
+                    "commit": commit, "author": author, "date": date, "message": message, "files": shown,
+                    "files_total": len(files),
+                })
+            if len(changes) >= limit:
+                break
+        return changes
+
+    def file_history(self, path: str, limit: int) -> list[dict[str, Any]]:
+        """History of one note, following renames, newest first. Works for a note that no longer exists."""
+        rel = normalize_rel(path)
+        try:
+            out = self._git(
+                "-c", "core.quotepath=off", "log", f"-n{limit}", "--follow", "--no-merges", "--name-status",
+                f"--format={self._RECORD}%H{self._FIELD}%an{self._FIELD}%aI{self._FIELD}%s", "--", rel,
+            ).stdout
+        except GitError:
+            return []
+        history: list[dict[str, Any]] = []
+        for chunk in out.split(self._RECORD)[1:]:
+            header, _, body = chunk.partition("\n")
+            commit, author, date, message = (header.split(self._FIELD) + ["", "", "", ""])[:4]
+            entry: dict[str, Any] = {"commit": commit, "author": author, "date": date, "message": message, "change": "M", "path": rel}
+            for line in body.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0]:
+                    entry["change"] = parts[0][:1]
+                    if parts[0][:1] == "R" and len(parts) == 3:
+                        entry["renamed_from"], entry["path"] = parts[1], parts[2]
+                    else:
+                        entry["path"] = parts[-1]
+                    break
+            history.append(entry)
+        return history
+
+    @staticmethod
+    def _safe(path: str) -> bool:
+        try:
+            normalize_rel(path)
+        except ValueError:
+            return False
+        return True
 
     def unstage(self, paths: Sequence[str]) -> None:
         """Reset the index entries of ``paths`` to HEAD (undo of our own ``git add``); the work tree is untouched."""

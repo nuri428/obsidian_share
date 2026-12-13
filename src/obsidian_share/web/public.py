@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -111,6 +112,8 @@ class _LruCache[T]:
                     del self._flights[key]
 
 
+RECENT_LIMIT = 10  # entries in the 'recent updates' list of a wiki home page
+
 @dataclass(frozen=True)
 class _Scope:
     """Everything one request needs, with ONE immutable snapshot of the index."""
@@ -203,8 +206,27 @@ def create_public_router(provider: SiteProvider, templates: Jinja2Templates) -> 
         if provider.multi_vault and _slug(request) is None:
             return page(request, "vaults.html", None, provider.site())
         scope = scope_of(request)
-        count = len(scope.snap.records(public_only=True))
-        return page(request, "index.html", scope, provider.site(), note_count=count)
+        public = scope.snap.records(public_only=True)
+        extra: dict[str, Any] = {}
+        landing_path = scope.vault.landing_path
+        landing = scope.snap.get(landing_path) if landing_path else None
+        # a wiki home page: its index page plus what changed lately. Only PUBLIC pages, so a page the
+        # private tags hide is neither shown as the introduction nor listed (not even by title).
+        if landing is not None and landing.visibility.public:
+            ctx = context_for(scope.snap, public_only=True, url_prefix=scope.prefix)
+            fingerprint = scope.snap.public_fingerprint()
+            extra["landing_html"] = renders.get_or_create(
+                (scope.vault.slug, scope.prefix, landing.path, fingerprint),
+                lambda: render_markdown(landing.parsed.body, ctx, current_path=landing.path),
+            ).html
+        if landing_path:
+            ctx = context_for(scope.snap, public_only=True, url_prefix=scope.prefix)
+            newest = sorted((r for r in public if r.path != landing_path), key=lambda r: (-r.mtime, r.path))[:RECENT_LIMIT]
+            extra["recent"] = [
+                {"title": r.title, "url": ctx.note_url(r.path), "date": datetime.fromtimestamp(r.mtime, tz=UTC).strftime("%Y-%m-%d")}
+                for r in newest
+            ]
+        return page(request, "index.html", scope, provider.site(), note_count=len(public), **extra)
 
     def note(request: Request, path: str) -> Response:
         scope = scope_of(request)

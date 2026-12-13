@@ -192,6 +192,45 @@ def build_mcp(
         Returns {slug, name, notes, writable, read_only_reason, warnings, sync: {state, last_error, last_sync_at, unpushed_commits}}."""
         return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
 
+    @mcp.tool(name="obsidian_recent_changes", annotations=READ)
+    @limited("read")
+    async def recent_changes(
+        vault: Vault = None,
+        limit: Annotated[int, Field(ge=1, le=100, description="How many commits (newest first).")] = 20,
+        folder: Annotated[str | None, Field(description="Only commits that touched this vault folder, e.g. 'wiki'.")] = None,
+    ) -> dict[str, Any]:
+        """The latest git commits that changed notes: who changed what, when. Use it to see what was touched lately
+        (for example before a lint or to review an agent's work). Needs a git-backed vault.
+
+        Returns {changes: [{commit, author, date, message, files: [{status: A|M|D, path, public: bool|null}], files_total}]}."""
+        return await _guard(_now(lambda: service.recent_changes(_caller(), vault, limit, folder)))
+
+    @mcp.tool(name="obsidian_note_history", annotations=READ)
+    @limited("read")
+    async def note_history(
+        path: Path_, vault: Vault = None,
+        limit: Annotated[int, Field(ge=1, le=100, description="How many commits (newest first).")] = 20,
+    ) -> dict[str, Any]:
+        """The commits that changed one note, following renames; works for a note that was deleted. Empty when the
+        path never existed. Needs a git-backed vault.
+
+        Returns {path, history: [{commit, author, date, message, change: A|M|D|R, path, renamed_from?}]}."""
+        return await _guard(_now(lambda: service.note_history(_caller(), vault, path, limit)))
+
+    @mcp.tool(name="obsidian_lint", annotations=READ)
+    @limited("read")
+    async def lint(
+        vault: Vault = None,
+        limit: Annotated[int, Field(ge=1, le=MAX_LIST_LIMIT, description="Maximum entries per problem list.")] = 50,
+    ) -> dict[str, Any]:
+        """Health check of the wiki: orphan pages nobody links to, broken links, pages without `sources` (LLM wiki),
+        pages the private tags hide inside the public folder, public pages that link to private ones (their links
+        are dead on the website), and duplicate titles. Scope: the wiki folder of an LLM wiki, else the whole vault.
+
+        Returns {kind, scope, checks, counts, truncated, orphans, broken_links, missing_sources?, hidden_by_rules?,
+        public_links_to_private, duplicate_titles}; lists are capped by `limit`, `counts` are exact."""
+        return await _guard(_now(lambda: service.lint(_caller(), vault, limit)))
+
     @mcp.tool(name="obsidian_create_note", annotations=WRITE)
     @limited("write")
     async def create_note(

@@ -46,6 +46,15 @@ class VaultProfile:
     kind: str
     label: str
     description: str
+    requires_sources: bool = False  # lint flags pages without a `sources` frontmatter entry
+
+    def lint_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
+        """The vault-path prefix the generic wiki checks cover ("" = the whole vault)."""
+        return ""
+
+    def special_pages(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> frozenset[str]:
+        """Pages that are infrastructure (index, log): never reported as orphans or for missing sources."""
+        return frozenset()
 
     def default_rules(self, *, wiki_dir: str = DEFAULT_WIKI_DIR, private_tags: tuple[str, ...] = DEFAULT_PRIVATE_TAGS) -> PublishRules:
         return PublishRules()
@@ -68,6 +77,12 @@ class LlmWikiProfile(VaultProfile):
 
     def landing_path(self, *, wiki_dir: str = DEFAULT_WIKI_DIR) -> str | None:
         return f"{wiki_dir}/index.md"
+
+    def lint_scope(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> str:
+        return f"{wiki_dir}/"
+
+    def special_pages(self, wiki_dir: str = DEFAULT_WIKI_DIR) -> frozenset[str]:
+        return frozenset({f"{wiki_dir}/index.md", f"{wiki_dir}/log.md"})
 
     def scaffold(self, *, wiki_dir: str = DEFAULT_WIKI_DIR, private_tags: tuple[str, ...] = DEFAULT_PRIVATE_TAGS) -> dict[str, str]:
         tags = ", ".join(f"`{tag}`" for tag in private_tags)
@@ -152,7 +167,7 @@ changes it. This folder is private.
 
 OBSIDIAN = VaultProfile(kind="obsidian", label="Obsidian 볼트", description="Obsidian 앱에서 편집하는 볼트. 노트별로 공개를 선택합니다(기본 비공개).")
 LLM_WIKI = LlmWikiProfile(
-    kind="llm_wiki", label="LLM 위키",
+    kind="llm_wiki", label="LLM 위키", requires_sources=True,
     description="에이전트가 쓰고 가꾸는 위키. 기본 비공개이고 위키 폴더만 공개하며, 비공개 태그가 붙은 페이지는 그 안에서도 비공개입니다.",
 )
 PROFILES = {profile.kind: profile for profile in (OBSIDIAN, LLM_WIKI)}

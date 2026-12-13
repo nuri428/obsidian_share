@@ -21,6 +21,7 @@ from typing import Any
 
 from obsidian_share.admin.audit import AuditService
 from obsidian_share.admin.tokens import TokenInfo
+from obsidian_share.mcp.lint import lint_vault
 from obsidian_share.mcp.notes import (
     NoteWriteError,
     append_text,
@@ -34,7 +35,8 @@ from obsidian_share.mcp.notes import (
 from obsidian_share.sync.repo import Identity
 from obsidian_share.vault.index import MAX_NOTE_BYTES, NoteRecord
 from obsidian_share.vault.parser import parse_note
-from obsidian_share.vault.paths import PathError, ensure_note_path, resolve_in_vault
+from obsidian_share.vault.paths import PathError, ensure_note_path, normalize_rel, resolve_in_vault
+from obsidian_share.vault.profiles import profile_for
 from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.runtime import VaultRuntime
 from obsidian_share.vault.visibility import evaluate
@@ -242,6 +244,52 @@ class NoteService:
                 "unpushed_commits": sync.unpushed,
             },
         }
+
+    def _history_repo(self, runtime: VaultRuntime) -> Any:
+        if runtime.repo is None:
+            raise McpError("This vault has no git history: it is not a git repository.")
+        return runtime.repo
+
+    def recent_changes(self, info: TokenInfo, vault: str | None, limit: int, folder: str | None) -> dict[str, Any]:
+        """Latest commits touching notes. Blocking (runs git): the server calls it off the event loop."""
+        runtime = self.runtime_for(info, vault, "read")
+        repo = self._history_repo(runtime)
+        wanted = self._folder(folder)
+        changes = repo.recent_changes(max(1, min(limit, 100)), wanted)
+        snap = runtime.index.snapshot()
+        for change in changes:
+            for item in change["files"]:
+                rec = snap.get(item["path"])
+                item["public"] = None if rec is None else rec.visibility.public
+        return {"changes": changes}
+
+    def note_history(self, info: TokenInfo, vault: str | None, path: str, limit: int) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        repo = self._history_repo(runtime)
+        rel = self._rel(path)
+        return {"path": rel, "history": repo.file_history(rel, max(1, min(limit, 100)))}
+
+    def lint(self, info: TokenInfo, vault: str | None, limit: int) -> dict[str, Any]:
+        runtime = self.runtime_for(info, vault, "read")
+        profile = profile_for(runtime.config.kind)
+        wiki_dir = runtime.config.wiki_dir
+        report = lint_vault(
+            runtime.index.snapshot(), scope=profile.lint_scope(wiki_dir), special=profile.special_pages(wiki_dir),
+            requires_sources=profile.requires_sources, scope_is_public=runtime.config.kind == "llm_wiki",
+            limit=max(1, min(limit, MAX_LIST_LIMIT)),
+        )
+        return {"kind": runtime.config.kind, **report}
+
+    @staticmethod
+    def _folder(folder: str | None) -> str:
+        if not folder:
+            return ""
+        if _CONTROL.search(folder):
+            raise McpError("Invalid folder: control characters are not allowed.")
+        try:
+            return normalize_rel(folder)
+        except PathError as exc:
+            raise McpError(f"Invalid folder {folder!r}: {exc}. Use a vault-relative folder such as 'wiki' or 'notes/ideas'.") from None
 
     # ------------------------------------------------------------------ write plumbing
     @staticmethod
@@ -513,7 +561,7 @@ class NoteService:
 
         rels = [src_rel, dst_rel, *linkers]
         sha = await self._commit(
-            info, runtime, rels, f"move {src_rel} -> {dst_rel}", "mcp.note_moved", write, journal, audit_detail,
+            info, runtime, rels, f"move {src_rel} to {dst_rel}", "mcp.note_moved", write, journal, audit_detail,
         )
         out = {**self._result(runtime, dst_rel, sha), "moved_from": src_rel, "links_updated": sorted(changed)}
         if dirty:

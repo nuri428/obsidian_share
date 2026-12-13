@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from obsidian_share.vault.profiles import profile_for
 from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.runtime import VaultRuntime
 from obsidian_share.web.site import SiteSettings, VaultView
@@ -30,7 +31,9 @@ class RegistrySiteProvider:
 
     @staticmethod
     def _view(runtime: VaultRuntime) -> VaultView:
-        return VaultView(slug=runtime.config.slug, name=runtime.config.name, index=runtime.index)
+        config = runtime.config
+        landing = profile_for(config.kind).landing_path(wiki_dir=config.wiki_dir)
+        return VaultView(slug=config.slug, name=config.name, index=runtime.index, landing_path=landing)
 
     def vault(self, slug: str | None) -> VaultView | None:
         runtime = self._registry.get(slug or self._registry.default_slug)

@@ -37,7 +37,7 @@ def test_the_skill_mentions_every_tool_and_only_real_ones():
     mentioned = set(re.findall(r"\bobsidian_[a-z_]+\b", skill))
     real = tool_names()
     assert mentioned <= real, f"the skill names tools that do not exist: {mentioned - real}"
-    assert real == {"obsidian_" + n for n in ["list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status", "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note"]}
+    assert real == {"obsidian_" + n for n in ["list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status", "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note", "recent_changes", "note_history", "lint"]}
     for must in ("confirm_public", "expected_sha", "has_more", "next_cursor", "Conflict"):
         assert must in skill, must
 
@@ -148,3 +148,14 @@ def test_the_docs_do_not_promise_a_webhook_that_does_not_exist():
     readme = (ROOT / "README.md").read_text()
     caddy = (ROOT / "Caddyfile").read_text()
     assert "/hooks" not in readme and "/hooks" not in caddy
+
+
+def test_the_llm_wiki_skill_is_well_formed_and_names_only_real_tools():
+    skill = (ROOT / "plugin/skills/llm-wiki/SKILL.md").read_text()
+    head = skill.split("---")[1]
+    assert re.search(r"^name: llm-wiki$", head, re.MULTILINE) and re.search(r"^description: .{60,}", head, re.MULTILINE)
+    mentioned = set(re.findall(r"\bobsidian_[a-z_]+\b", skill))
+    assert mentioned <= tool_names(), mentioned - tool_names()
+    assert {"obsidian_lint", "obsidian_recent_changes", "obsidian_note_history"} <= mentioned
+    for must in ("confirm_public", "expected_sha", "Conflict", "private", "SCHEMA.md", "sources"):
+        assert must in skill, must

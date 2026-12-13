@@ -23,13 +23,13 @@ MOJIBAKE = re.compile(r"[ÃÂ][\x80-\xbf]|ë[\x80-\xbf´¸]|ì[\x80-\xbf]|í[\x8
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None, **settings) -> None:
+    def __init__(self, tmp_path: Path, seed: dict[str, str] | None = None, vault_form: dict[str, str] | None = None, **settings) -> None:
         self.tmp = tmp_path
         self.con = Console(tmp_path, **settings)
         self.runner = make_runner(tmp_path)
         self.origin = make_origin(tmp_path, self.runner, seed or SEED)
         self.work = clone(tmp_path, self.runner, self.origin, "vaults/main")
-        assert self.con.create("main", path=self.work).status_code == 303
+        assert self.con.create("main", path=self.work, **(vault_form or {})).status_code == 303
         self.client = TestClient(self.con.app, base_url=ORIGIN)
         with self.con.state.sessions() as s:
             self.root_id = s.scalar(select(User.id).where(User.username_key == "root"))
@@ -140,6 +140,7 @@ def test_oversized_bodies_are_refused_with_413_and_the_cap_is_what_decides(h):
 def test_tools_are_discoverable_and_annotated(h):
     tools = {t["name"]: t for t in h.rpc(h.token(), "tools/list").json()["result"]["tools"]}
     assert set(tools) == {"obsidian_list_vaults", "obsidian_list_notes", "obsidian_read_note", "obsidian_search_notes", "obsidian_get_links", "obsidian_vault_status",
+                          "obsidian_recent_changes", "obsidian_note_history", "obsidian_lint",
                           "obsidian_create_note", "obsidian_update_note", "obsidian_append_to_note", "obsidian_set_visibility", "obsidian_move_note", "obsidian_delete_note"}
     for name in ("obsidian_list_vaults", "obsidian_list_notes", "obsidian_read_note", "obsidian_search_notes", "obsidian_get_links", "obsidian_vault_status"):
         assert tools[name]["annotations"]["readOnlyHint"] is True, name

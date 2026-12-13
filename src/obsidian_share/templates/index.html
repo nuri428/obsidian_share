@@ -1,6 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
 <section class="home">
+  {% if landing_html %}<article class="prose landing">{{ landing_html|safe }}</article>{% endif %}
+  {% if recent %}
+  <section class="recent">
+    <h2>최근 업데이트</h2>
+    <ul>{% for item in recent %}<li><a href="{{ item.url }}">{{ item.title }}</a> <span class="muted small">{{ item.date }}</span></li>{% endfor %}</ul>
+  </section>
+  {% endif %}
   <p class="muted small">공개 노트 {{ note_count }}개</p>
   <div id="graph" class="graph graph-full" data-endpoint="{{ prefix }}/api/graph" role="img" aria-label="노트 연결 그래프"></div>
 </section>

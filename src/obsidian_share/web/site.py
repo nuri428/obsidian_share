@@ -55,6 +55,7 @@ class VaultView:
     name: str
     index: VaultIndex
     version_label: str = field(default="")
+    landing_path: str | None = None  # an LLM wiki shows this page on the home page
 
 
 class SiteProvider(Protocol):
