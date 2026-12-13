@@ -25,7 +25,8 @@ _URL = re.compile(r"(?<!\w)\w+://\S+")
 _H1 = re.compile(r"^#[ \t]+([^\r\n]+)", re.MULTILINE)
 MAX_FRONTMATTER_BYTES = 64 * 1024  # a note's metadata block; the note itself may be 2 MB
 _FRONTMATTER_OPENER = re.compile(r"\A---[ \t]*\r?\n")
-_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)^(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+_FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+_FENCE_LIKE = re.compile(r"-{3,}\s*\Z")  # any line of 3+ dashes: the old parser treated all of them as fences
 _SCALARS = (str, int, float, date, datetime)
 MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: unbounded length is quadratic
 MAX_TAG_DEPTH = 8
@@ -132,10 +133,30 @@ class _FrontmatterLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
-_FrontmatterLoader.yaml_implicit_resolvers = {
-    first: [(tag, rx) for tag, rx in resolvers if ":[0-5]?[0-9]" not in rx.pattern]
-    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
+_SEXAGESIMAL = re.compile(r"\|[^|\n]*?\(\?::\[0-5\]\?\[0-9\]\)\+(?:\\\.\[0-9_\]\*)?")
+
+
+def _without_sexagesimal(rx: re.Pattern[str]) -> re.Pattern[str]:
+    """The int/float resolvers minus their ``1:30:45`` alternative (everything else keeps working)."""
+    cleaned = _SEXAGESIMAL.sub("", rx.pattern)
+    if ":[0-5]?[0-9]" in cleaned:  # PyYAML changed shape: fall back to no resolver at all rather than a slow one
+        raise RuntimeError("unexpected PyYAML number pattern")
+    return re.compile(cleaned, rx.flags)
+
+
+def _safe_resolvers() -> dict[str, list[tuple[str, re.Pattern[str]]]]:
+    out: dict[str, list[tuple[str, re.Pattern[str]]]] = {}
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items():
+        kept = []
+        for tag, rx in resolvers:
+            if ":[0-5]?[0-9]" in rx.pattern:
+                rx = _without_sexagesimal(rx)
+            kept.append((tag, rx))
+        out[first] = kept
+    return out
+
+
+_FrontmatterLoader.yaml_implicit_resolvers = _safe_resolvers()
 
 
 def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
@@ -147,7 +168,10 @@ def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
         return {}, text, True
     match = _FRONTMATTER.match(start)
     if match is None:
-        return {}, text, _FRONTMATTER_OPENER.match(start) is None  # an opener without a closer is bad
+        # Something that LOOKS like an opener (``----``, ``---`` + a Unicode space, no closer) but is not one
+        # we read: unreadable, therefore private. Only text that merely starts with dashes is plain body.
+        first_line = start.split("\n", 1)[0]
+        return {}, text, _FENCE_LIKE.fullmatch(first_line) is None
     body = start[match.end() :]
     raw = match.group(1)
     if len(raw) > MAX_FRONTMATTER_BYTES:
@@ -164,8 +188,24 @@ def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
 
 
 _COMMENT_SPLIT = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", re.DOTALL)
-_OBSIDIAN_COMMENT = re.compile(r"%%.*?%%", re.DOTALL)
-_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _remove_delimited(text: str, opener: str, closer: str) -> str:
+    """Drop every ``opener ... closer`` span. Plain ``str.find`` in ONE forward pass: an opener with no
+    closer ends the scan (a regex retries from every later opener: quadratic on ``<!--<!--<!--...``)."""
+    out: list[str] = []
+    cursor = 0
+    while True:
+        start = text.find(opener, cursor)
+        if start < 0:
+            break
+        end = text.find(closer, start + len(opener))
+        if end < 0:
+            break
+        out.append(text[cursor:start])
+        cursor = end + len(closer)
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _strip_comments(text: str) -> str:
@@ -175,12 +215,7 @@ def _strip_comments(text: str) -> str:
         return text
     parts = _COMMENT_SPLIT.split(text)
     for index in range(0, len(parts), 2):
-        part = parts[index]
-        if part.count("%%") >= 2:
-            part = _OBSIDIAN_COMMENT.sub("", part)
-        if "<!--" in part and "-->" in part:
-            part = _HTML_COMMENT.sub("", part)
-        parts[index] = part
+        parts[index] = _remove_delimited(_remove_delimited(parts[index], "%%", "%%"), "<!--", "-->")
     return "".join(parts)
 
 

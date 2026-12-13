@@ -176,3 +176,50 @@ def test_the_sanitizer_keeps_ordinary_markup_and_forces_a_safe_rel():
 
     out = sanitize('<p><a href="https://example.com/a?b=1">link</a> <strong>bold</strong></p>')
     assert 'href="https://example.com/a?b=1"' in out and "<strong>bold</strong>" in out and 'rel="noopener noreferrer"' in out
+
+
+# --- the single-flight cache under failure and overwrite ----------------------------------------------------------------
+def test_waiters_behind_a_failing_computation_still_compute_one_at_a_time():
+    cache: _LruCache[str] = _LruCache(8)
+    state = {"running": 0, "peak": 0, "calls": 0}
+    guard = threading.Lock()
+    barrier = threading.Barrier(8)
+
+    def factory() -> str:
+        with guard:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+            state["calls"] += 1
+            first = state["calls"] == 1
+        time.sleep(0.15)
+        with guard:
+            state["running"] -= 1
+        if first:
+            raise RuntimeError("the first attempt fails")
+        return "ok"
+
+    def hit() -> None:
+        barrier.wait()
+        try:
+            cache.get_or_create(("k",), factory)
+        except RuntimeError:
+            pass
+
+    threads = [threading.Thread(target=hit) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert state["peak"] == 1, f"{state['peak']} computations ran at once for one key"
+    assert state["calls"] == 2, "one failure, then exactly one successful computation shared by everyone"
+    assert cache.peek(("k",)) == "ok"
+
+
+def test_overwriting_an_entry_does_not_double_count_its_weight():
+    cache: _LruCache[str] = _LruCache(10, max_weight=1000, weigher=len)
+    with cache._lock:
+        cache._store(("a",), "x" * 100, 100)
+        cache._store(("a",), "y" * 100, 100)
+        cache._store(("b",), "z" * 50, 50)
+    assert cache.weight == 150 and cache.peek(("a",)) == "y" * 100
+    assert cache.weight == sum(w for _v, w in cache._items.values())

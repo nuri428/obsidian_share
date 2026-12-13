@@ -120,7 +120,7 @@ def _flag(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return value == 1
+        return False  # ``publish: 1`` is not an explicit yes (and 0 is a no)
     if isinstance(value, str):
         return value.strip().lower() in _TRUE
     return False
@@ -146,6 +146,8 @@ def evaluate(path: str, note: ParsedNote, rules: PublishRules) -> Visibility:
     """Apply the rules in priority order; the first matching private signal wins."""
     if note.bad_frontmatter:
         return Visibility(False, "frontmatter could not be read (kept private)")
+    if len(path) > MAX_MATCH_PATH:
+        return Visibility(False, "path too long to evaluate (kept private)")
     flags = _frontmatter_flags(note, rules.frontmatter_keys)
     if False in flags:
         return Visibility(False, "frontmatter publish: false")

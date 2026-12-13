@@ -222,9 +222,11 @@ class VaultRegistry:
             with self._lock:
                 old = self._runtimes.get(slug)
                 self._runtimes = MappingProxyType({k: v for k, v in self._runtimes.items() if k != slug})
-            if old is not None:
-                await old.stop()
-            self._removals[slug] = self._removals.get(slug, 0) + 1  # after the stop: see replace()
+            try:
+                if old is not None:
+                    await old.stop()
+            finally:
+                self._removals[slug] = self._removals.get(slug, 0) + 1  # after the stop: see replace()
 
     def _runtime(self, slug: str) -> VaultRuntime:
         runtime = self._runtimes.get(slug)

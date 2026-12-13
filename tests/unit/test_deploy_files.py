@@ -118,7 +118,7 @@ def test_gitignore_keeps_secrets_out_of_the_repo():
     assert ".env" in ignored and "secrets/" in ignored and "data/" in ignored
 
 
-@pytest.mark.parametrize("puid,pgid,ok", [("1000", "1000", True), ("0", "1000", False), ("1000", "0", False), ("abc", "1000", False), ("", "", True), ("1000;id", "1000", False)])
+@pytest.mark.parametrize("puid,pgid,ok", [("1000", "1000", True), ("0", "1000", False), ("1000", "0", False), ("abc", "1000", False), ("", "", True), ("1000;id", "1000", False), ("007", "1000", True), ("00", "1000", False), ("1000", "000", False)])
 def test_the_entrypoint_refuses_root_and_junk_ids(tmp_path, puid, pgid, ok):
     """Run the real script with fake groupmod/usermod/gosu/stat/chown/id so only its decisions are exercised."""
     import os

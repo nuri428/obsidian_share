@@ -1,5 +1,6 @@
 """Stage 9 review: server-logic defects found by reading the code and confirmed by reproduction."""
 
+import asyncio
 import threading
 import time
 from datetime import datetime
@@ -125,3 +126,37 @@ async def test_a_commit_that_lands_during_a_hot_reload_is_not_lost_from_the_new_
     assert new is not old
     assert new.index.snapshot().get("race.md") is not None, "the replacement index must not miss a commit made during the swap"
     await registry.stop()
+
+
+# --- the ghost-vault window found by the regression review ---------------------------------------------------------
+def test_a_vault_deleted_while_its_source_is_being_changed_does_not_linger_as_a_ghost(tmp_path):
+    from sqlalchemy import delete
+
+    from obsidian_share.admin.vault_admin import VaultAdmin
+    from obsidian_share.db.models import Vault
+    from tests.integration.test_admin_vaults import Console
+
+    con = Console(tmp_path)
+    assert con.create("main", path=con.make_vault_dir("main")).status_code == 303
+    new_home = con.make_vault_dir("moved")
+    admin = VaultAdmin(con.state)
+    real_replace = con.registry.replace
+
+    async def replace_while_a_delete_lands(config, warnings=()):
+        runtime = await real_replace(config, warnings)
+        with con.state.sessions() as session:  # the other administrator's delete commits right now
+            session.execute(delete(Vault).where(Vault.slug == "main"))
+            session.commit()
+        return runtime
+
+    con.registry.replace = replace_while_a_delete_lands  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        with pytest.raises(KeyError):
+            await admin.update_source(
+                "main", name="Renamed", branch="main", git_url=None, local_path=new_home,
+                credential=None, clear_credential=False, actor="root", ip="127.0.0.1",
+            )
+
+    asyncio.run(scenario())
+    assert con.registry.get("main") is None, "no runtime may outlive its database row"

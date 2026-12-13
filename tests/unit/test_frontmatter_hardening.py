@@ -147,3 +147,50 @@ def test_a_public_tag_hidden_in_a_comment_does_not_publish_the_note():
 
 def test_a_visible_public_tag_still_publishes():
     assert evaluate("n.md", parse_note("# Title\n#public\n"), PublishRules()).public
+
+
+# --- findings of the independent regression review of the first fix set ----------------------------------------------
+def test_unclosed_html_comment_openers_are_not_quadratic():
+    for payload in ["-->" + "<!--" * 40_000, "-->" + "<!--" * 400_000, "%%" + "a%%" * 1 + "x" * 1_000_000, "<!--" * 400_000 + "-->"]:
+        _, took = timed(lambda p=payload: parse_note(p))
+        assert took < 1.0, (payload[:8], f"{took:.1f}s")
+
+
+def test_comment_stripping_still_removes_closed_comments_and_keeps_unclosed_text():
+    note = parse_note("keep <!-- gone --> keep2 %% gone2 %% keep3 <!-- open never closed\nstill here\n")
+    assert "gone" not in note.body and "keep" in note.body and "keep2" in note.body and "keep3" in note.body
+    assert "open never closed" in note.body and "still here" in note.body
+
+
+@pytest.mark.parametrize("opener", ["----", "-----", "---　", "--- ", "---\x0c", "---  "])
+@pytest.mark.parametrize("rules", [OPT_OUT, INCLUDE_ALL], ids=["opt_out", "include-all"])
+def test_an_opener_the_old_parser_accepted_never_turns_a_veto_into_a_publication(opener, rules):
+    """A near-miss fence (more dashes, a Unicode space typed by a Korean IME) must not silently drop the block
+    that says ``publish: false``: it is unreadable, therefore private."""
+    note = parse_note(f"{opener}\npublish: false\n{opener}\nbody")
+    assert not evaluate("n.md", note, rules).public
+
+
+def test_a_dots_line_does_not_close_the_block_early():
+    note = parse_note("---\npublish: true\n...\ntags: [private]\n---\nbody")
+    assert not evaluate("n.md", note, PublishRules()).public
+    assert not evaluate("n.md", parse_note("---\npublish: false\n...\ntitle: x\n---\nbody"), OPT_OUT).public
+
+
+def test_ordinary_numbers_stay_numbers_but_clock_times_stay_text():
+    fm = parse_note("---\norder: 3\nratio: 0.5\nhex: 0x1F\nbig: 1_000\ntime: 12:30\nsexa: 1:30:45\nneg: -7\n---\n").frontmatter
+    assert fm["order"] == 3 and fm["ratio"] == 0.5 and fm["hex"] == 31 and fm["big"] == 1000 and fm["neg"] == -7
+    assert fm["time"] == "12:30" and fm["sexa"] == "1:30:45"
+
+
+@pytest.mark.parametrize("value,public", [("1", False), ("2", False), ("1.0", False), ('"1"', True), ("true", True), ("yes", True), ('"yes"', True)])
+def test_only_explicit_true_publishes_a_bare_number_never_does(value, public):
+    assert evaluate("n.md", parse_note(f"---\npublish: {value}\n---\nbody"), PublishRules()).public is public
+
+
+def test_a_path_too_long_to_match_any_glob_is_private_not_unexcluded():
+    from obsidian_share.vault.visibility import MAX_MATCH_PATH
+
+    long_path = "a/" * (MAX_MATCH_PATH // 2 + 10) + "n.md"
+    assert not evaluate(long_path, parse_note("---\npublish: true\n---\n"), PublishRules()).public
+    assert not evaluate(long_path, parse_note("body"), OPT_OUT).public

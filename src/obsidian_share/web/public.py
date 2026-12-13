@@ -35,6 +35,14 @@ ASSET_MAX_BYTES = 25 * 1024 * 1024
 
 
 
+class _Flight:
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users = 0
+
+
 class _LruCache[T]:
     """Thread-safe LRU bounded by entry count AND total weight, with single flight: concurrent misses
     for one key wait for the first computation instead of each burning CPU on the same render."""
@@ -48,7 +56,12 @@ class _LruCache[T]:
         self._lock = threading.Lock()
         self._items: OrderedDict[tuple[Any, ...], tuple[T, int]] = OrderedDict()
         self._weight = 0
-        self._flights: dict[tuple[Any, ...], threading.Lock] = {}
+        self._flights: dict[tuple[Any, ...], _Flight] = {}
+
+    @property
+    def weight(self) -> int:
+        with self._lock:
+            return self._weight
 
     def peek(self, key: tuple[Any, ...]) -> T | None:
         with self._lock:
@@ -61,34 +74,41 @@ class _LruCache[T]:
             return (self._items[key][0],)
         return None
 
+    def _store(self, key: tuple[Any, ...], value: T, weight: int) -> None:
+        if (previous := self._items.pop(key, None)) is not None:
+            self._weight -= previous[1]  # an overwritten entry no longer counts
+        self._items[key] = (value, weight)
+        self._weight += weight
+        while len(self._items) > 1 and (
+            len(self._items) > self._size
+            or (self._max_weight is not None and self._weight > self._max_weight)
+        ):
+            _, (_old, old_weight) = self._items.popitem(last=False)
+            self._weight -= old_weight
+
     def get_or_create(self, key: tuple[Any, ...], factory: Callable[[], T]) -> T:
         with self._lock:
             if (hit := self._lookup(key)) is not None:
                 return hit[0]
-            flight = self._flights.setdefault(key, threading.Lock())
-        with flight:
-            with self._lock:
-                if (hit := self._lookup(key)) is not None:
-                    return hit[0]
-            try:
-                value = factory()
-            except BaseException:
+            flight = self._flights.setdefault(key, _Flight())
+            flight.users += 1
+        try:
+            with flight.lock:
                 with self._lock:
-                    self._flights.pop(key, None)
-                raise
-            weight = self._weigher(value)
+                    if (hit := self._lookup(key)) is not None:
+                        return hit[0]
+                value = factory()
+                weight = self._weigher(value)
+                with self._lock:
+                    self._store(key, value, weight)
+                return value
+        finally:
+            # the flight lives while ANY caller still waits on it, so a failure never lets a newcomer
+            # start a second concurrent computation next to the waiters
             with self._lock:
-                self._items[key] = (value, weight)
-                self._weight += weight
-                self._items.move_to_end(key)
-                while len(self._items) > 1 and (
-                    len(self._items) > self._size
-                    or (self._max_weight is not None and self._weight > self._max_weight)
-                ):
-                    _, (_old, old_weight) = self._items.popitem(last=False)
-                    self._weight -= old_weight
-                self._flights.pop(key, None)
-            return value
+                flight.users -= 1
+                if flight.users == 0 and self._flights.get(key) is flight:
+                    del self._flights[key]
 
 
 @dataclass(frozen=True)

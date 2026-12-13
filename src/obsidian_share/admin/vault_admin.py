@@ -137,6 +137,10 @@ class VaultAdmin:
                 raise FormError([exc.public_message]) from None
             except ValueError:
                 raise FormError([_DUPLICATE]) from None
+            if await asyncio.to_thread(self.row, slug) is None:
+                # the vault was deleted while we were rebuilding it: do not leave a runtime without a row
+                await self.registry.remove(slug)
+                raise KeyError(slug)
         elif new.name != old.name:
             self.registry.rename(slug, new.name)
         await asyncio.to_thread(self._write_source, slug, new, credential, clear_credential)
@@ -193,8 +197,10 @@ class VaultAdmin:
                 session.commit()
                 return bool(result.rowcount)
 
+        # row first, runtime second: a concurrent source change that re-checks the row then sees it gone
+        removed = await asyncio.to_thread(drop)
         await self.registry.remove(slug)
-        if not await asyncio.to_thread(drop):
+        if not removed:
             raise KeyError(slug)
         self._audit(actor, "vault.deleted", slug, ip)
 

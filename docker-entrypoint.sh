@@ -10,7 +10,10 @@ if [ "$(id -u)" = "0" ]; then
   case "$PUID$PGID" in
     ""|*[!0-9]*) echo "refusing to start: PUID and PGID must be plain numbers" >&2; exit 64 ;;
   esac
-  if [ "$PUID" -eq 0 ] || [ "$PGID" -eq 0 ]; then
+  # "007" is 7, not octal and not different from "7": normalise, and read an all-zero id as root
+  PUID="$(printf '%s' "$PUID" | sed 's/^0*//')"
+  PGID="$(printf '%s' "$PGID" | sed 's/^0*//')"
+  if [ -z "$PUID" ] || [ -z "$PGID" ]; then
     echo "refusing to start: PUID/PGID 0 would run the app as root; use the id of the user that owns the vault" >&2
     exit 64
   fi
