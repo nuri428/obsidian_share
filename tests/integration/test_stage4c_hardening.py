@@ -71,7 +71,7 @@ def clone_cfg(slug: str, origin: Path, **kw) -> VaultConfig:
 def test_credential_stays_pinned_to_the_adopted_host_when_the_config_is_edited(tmp_path, runner, origin):
     path = adopt_dir(tmp_path, runner, origin)
     runner.run(path, "remote", "set-url", "origin", "https://github.com/me/vault.git")
-    registry = new_registry(tmp_path, env={"GIT_PAT_MAIN": "secret-token"})
+    registry = new_registry(tmp_path, env={"GIT_PAT_MAIN": "secret-token", "GIT_PAT_ALLOWED_HOSTS": "github.com"})
     runtime = registry.add_blocking(local("main", path))  # note: no git_url configured
     first = runtime.worker._auth()
     assert first is not None and first.host == "github.com"

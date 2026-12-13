@@ -44,7 +44,7 @@ docker compose up -d --build
 - 앱 컨테이너는 root로 시작해 uid만 맞춘 뒤 **권한을 내립니다**(`gosu`). `cap_drop: ALL`(필요한 3개만 추가), `no-new-privileges`가 적용됩니다.
 - **Git 원격은 `https://` 주소만 지원합니다**(접근 토큰 PAT 사용). `git@github.com:...` 같은 ssh 주소는 서버에 키와 known_hosts를 줄 방법이 아직 없어서 인증할 수 없습니다. 이미 ssh로 clone한 폴더를 마운트했다면 `git remote set-url origin https://github.com/OWNER/REPO.git`로 바꿔 주세요. 콘솔은 ssh 주소를 입력 단계에서 거절합니다.
 - **PAT**: 콘솔에 입력하면 암호화되어 DB에 저장됩니다. Docker secret으로 주려면 `secrets/git_pat_main.txt`(볼트 slug가 `main`일 때. 다른 slug는 `docker-compose.pat.yml`을 복사해 파일 이름을 바꾸세요)를 만들고
-  `docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d` 로 실행하세요. 우선순위는 **secret 파일 > 환경변수(`GIT_PAT_<SLUG>`) > 콘솔 값**이며, PAT는 URL이나 `.git/config`에 저장되지 않습니다.
+  `docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d` 로 실행하세요. 우선순위는 **secret 파일 > 환경변수(`GIT_PAT_<SLUG>`) > 콘솔 값**이며, PAT는 URL이나 `.git/config`에 저장되지 않습니다. **secret 파일과 환경변수 토큰은 호스트 정보가 없어서, `GIT_PAT_ALLOWED_HOSTS`(예: `github.com`)에 적은 호스트로만 전달됩니다. 목록이 없으면 쓰이지 않습니다.** 콘솔에 입력한 값은 그 볼트의 호스트용으로 저장되고, 호스트를 바꾸면 지워집니다.
 - `BASE_URL`은 compose가 `https://${DOMAIN}`으로 정해 줍니다(`.env`에는 `DOMAIN`만 맞으면 됩니다). 앱 컨테이너는 `init`과 `stop_grace_period: 30s`로 종료 신호를 받아, 진행 중인 git 명령을 약 12초 안에 멈추고 끝납니다.
 - `/admin`을 사내망으로만 열고 싶으면 `Caddyfile`의 주석 처리된 `@console`/`@outsiders` 블록을 켜세요.
 

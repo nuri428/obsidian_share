@@ -223,16 +223,6 @@ class VaultAdmin:
         host_changed = _host_of(old.git_url) != _host_of(git_url)
         # A stored token was given for ONE host. Pointing the vault at another host must not carry it along (a typo or a
         # hostile address would receive it at the very first connection test): the administrator enters one for the new host.
-        if host_changed and self.registry.ambient_token_blocks_host(old, _host_of(git_url)):
-            raise FormError(
-                [
-                    (
-                        "이 볼트에는 환경변수 또는 시크릿 파일로 제공된 접근 토큰이 있고, 그 토큰은 기존 호스트용입니다. "
-                        "새 호스트로 보내지 않도록 주소 변경을 거부했습니다. 서버 설정에서 그 토큰을 제거하거나, "
-                        "새 호스트를 GIT_PAT_ALLOWED_HOSTS에 추가한 뒤 다시 시도하세요"
-                    )
-                ]
-            )
         inherited = None if host_changed else old.credential_db_value
         new_credential = None if clear_credential else (credential or inherited)
         # ... and it must leave the DATABASE too: left there, the next restart would load it and send it to the new host

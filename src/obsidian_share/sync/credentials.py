@@ -3,10 +3,10 @@
 Tokens are wrapped in a ``Credential`` whose repr/str never include the secret, so a stray
 log line or traceback cannot leak it.
 
-Per-vault credentials (secret file ``git_pat_<slug>``, env ``GIT_PAT_<SLUG>``, the DB value) were
-put there for that vault by an admin. The one *global* token (``GIT_PAT``) is different: it would
-be handed to whatever host a vault's URL names, so it is only released to hosts listed in
-``GIT_PAT_ALLOWED_HOSTS`` and fails closed when that list is absent.
+The DB value was typed for that vault's host by an administrator. The secret file (``git_pat_<slug>``), the
+per-vault variable (``GIT_PAT_<SLUG>``) and the global ``GIT_PAT`` carry no host of their own: they would be
+handed to whatever host a vault's URL names, so they are only released to hosts listed in
+``GIT_PAT_ALLOWED_HOSTS`` and fail closed when that list is absent.
 """
 
 from __future__ import annotations
@@ -67,14 +67,18 @@ def resolve_credential(
     slug = validate_slug(slug)
     environ = os.environ if env is None else env
 
-    secret = _read_secret(secrets_dir / f"git_pat_{slug}", secrets_dir)
+    # An environment or secret-file token carries no host of its own, so it is released only to a host the operator
+    # listed: checked HERE, where the token is used, not once when an address is saved (a token that appears later, or
+    # an address changed by another route, would slip past a check made earlier).
+    released = bool(host) and (host or "").lower() in _allowed_hosts(environ)
+    secret = _read_secret(secrets_dir / f"git_pat_{slug}", secrets_dir) if released else None
     if secret:
         return Credential("secret", secret)
-    scoped = environ.get(f"GIT_PAT_{slug.upper().replace('-', '_')}", "").strip()
+    scoped = environ.get(f"GIT_PAT_{slug.upper().replace('-', '_')}", "").strip() if released else ""
     if scoped:
         return Credential("env", scoped)
     global_token = environ.get("GIT_PAT", "").strip()
-    if global_token and host and host.lower() in _allowed_hosts(environ):
+    if global_token and released:
         return Credential("env", global_token)
     if db_value and db_value.strip():
         return Credential("db", db_value.strip())

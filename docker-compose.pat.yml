@@ -2,6 +2,7 @@
 #   printf '%s' "ghp_xxx" > secrets/git_pat_main.txt && chmod 600 secrets/git_pat_main.txt
 #   docker compose -f docker-compose.yml -f docker-compose.pat.yml up -d
 # The file name is git_pat_<vault slug>; a secret beats an env value, which beats the console's value.
+# A secret is only sent to the hosts in GIT_PAT_ALLOWED_HOSTS (set it in .env, e.g. GIT_PAT_ALLOWED_HOSTS=github.com).
 services:
   app:
     secrets:

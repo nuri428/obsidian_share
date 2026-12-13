@@ -288,7 +288,7 @@ def test_auth_is_pinned_to_the_remote_host_and_only_for_https(tmp_path, runner, 
     reg = VaultRegistry(
         data_dir=tmp_path / "data", allowed_roots=[tmp_path / "vaults"],
         runner_factory=lambda _s: make_runner(tmp_path), url_validator=lambda u: u,
-        secrets_dir=tmp_path / "secrets", env={"GIT_PAT_MAIN": "tok", "GIT_PAT": "global"},
+        secrets_dir=tmp_path / "secrets", env={"GIT_PAT_MAIN": "tok", "GIT_PAT": "global", "GIT_PAT_ALLOWED_HOSTS": "github.com"},
     )
     https = reg.auth_for(local("main", tmp_path, git_url="https://GitHub.com/x/y.git"), "https://GitHub.com/x/y.git")
     assert https is not None and https.host == "github.com" and https.credential.token == "tok"

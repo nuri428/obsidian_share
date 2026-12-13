@@ -170,12 +170,13 @@ def test_secret_files_may_be_symlinks_inside_the_secrets_dir_but_not_outside(tmp
     (secrets / "..data").mkdir(parents=True)
     (secrets / "..data" / "git_pat_main").write_text("k8s-token\n")
     (secrets / "git_pat_main").symlink_to("..data/git_pat_main")  # how Kubernetes mounts secrets
-    assert resolve_credential("main", env={}, secrets_dir=secrets, db_value=None).token == "k8s-token"
+    listed = {"GIT_PAT_ALLOWED_HOSTS": "github.com"}
+    assert resolve_credential("main", host="github.com", env=listed, secrets_dir=secrets, db_value=None).token == "k8s-token"
 
     outside = tmp_path / "outside-secret"
     outside.write_text("stolen")
     (secrets / "git_pat_other").symlink_to(outside)
-    assert resolve_credential("other", env={}, secrets_dir=secrets, db_value=None) is None
+    assert resolve_credential("other", host="github.com", env=listed, secrets_dir=secrets, db_value=None) is None
 
 
 def test_credential_slug_is_validated_before_touching_the_filesystem(tmp_path):

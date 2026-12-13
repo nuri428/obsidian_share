@@ -166,10 +166,10 @@ def test_changing_the_host_of_a_vault_does_not_offer_the_stored_token_to_the_new
         session.commit()
     admin = VaultAdmin(con.state)
     local = Path(con.rows()[0].local_path)
-    seen: list[tuple[str | None, bool]] = []
+    seen: list[str | None] = []
 
-    def fake_test(config, url, branch=None, *, ambient=True):
-        seen.append((config.credential_db_value, ambient))
+    def fake_test(config, url, branch=None):
+        seen.append(config.credential_db_value)
         return False, "연결할 수 없습니다"
 
     monkeypatch.setattr(con.registry, "test_connection", fake_test)
@@ -182,12 +182,12 @@ def test_changing_the_host_of_a_vault_does_not_offer_the_stored_token_to_the_new
         return "saved"
 
     other_host = asyncio.run(change("https://evil.example/y.git"))
-    assert seen[-1] == (None, True), "the stored token was not carried to the new host (an ambient token would have blocked the move)"
+    assert seen[-1] is None, "the stored token was not carried to the new host"
     assert "다른 호스트로 보내지 않습니다" in other_host
     typed = asyncio.run(change("https://new.example/y.git", credential="a-token-for-the-new-host"))
-    assert seen[-1] == ("a-token-for-the-new-host", True), "the token typed for the new host is the one that is tried"
+    assert seen[-1] == "a-token-for-the-new-host", "the token typed for the new host is the one that is tried"
     same_host = asyncio.run(change("https://old.example/other.git"))
-    assert seen[-1] == ("the-stored-token", True) and "다른 호스트" not in same_host, "the same host keeps its token"
+    assert seen[-1] == "the-stored-token" and "다른 호스트" not in same_host, "the same host keeps its token"
     assert typed.startswith("연결할 수 없습니다")
 
 
@@ -221,65 +221,36 @@ def test_the_old_token_leaves_the_database_when_the_host_changes_so_a_restart_ca
     assert stored() == "a-token-for-the-third-host", "a token typed for the new host is the one that is kept"
 
 
-def test_a_token_from_the_environment_does_not_follow_a_vault_to_another_host_unless_that_host_is_listed(tmp_path, monkeypatch):
-    """An environment or secret-file token is provisioned for the host the vault has today and carries no host of its
-    own: moving the vault must not hand it to a new address (restart-proof: nothing is stored, the move is refused)."""
-    from sqlalchemy import select
-
-    from obsidian_share.admin.forms import FormError
-
-    con = Console(tmp_path)
-    con.create("main")
-    with con.state.sessions() as session:
-        row = session.scalar(select(Vault).where(Vault.slug == "main"))
-        row.git_url = "https://old.example/x.git"
-        session.commit()
-    admin = VaultAdmin(con.state)
-    local = Path(con.rows()[0].local_path)
-    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None, *, ambient=True: (True, "ok"))
-
-    def move(url: str | None) -> str:
-        async def run() -> str:
-            try:
-                await admin.update_source("main", name="Main", branch="main", git_url=url, local_path=local, credential=None, clear_credential=False, actor="t", ip="127.0.0.1")
-            except FormError as exc:
-                return "; ".join(exc.errors)
-            return "saved"
-
-        return asyncio.run(run())
-
-    def url_now() -> str | None:
-        with con.state.sessions() as session:
-            return session.scalar(select(Vault.git_url).where(Vault.slug == "main"))
-
-    assert move("https://new.example/y.git") == "saved", "premise: with no ambient token the move is allowed"
-    assert move("https://old.example/x.git") == "saved"
-    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token"}
-    refused = move("https://evil.example/y.git")
-    assert "GIT_PAT_ALLOWED_HOSTS" in refused and url_now() == "https://old.example/x.git", "refused, and nothing changed"
-    assert move("https://old.example/other.git") == "saved", "the same host is not a move"
-    # two saves instead of one: clear the address, then enter another host. The token was provisioned for old.example.
-    assert move(None) == "saved" and url_now() is None, "clearing the address sends nothing anywhere"
-    assert "GIT_PAT_ALLOWED_HOSTS" in move("https://evil.example/y.git") and url_now() is None, "and entering a host afterwards is still a move"
-    assert "GIT_PAT_ALLOWED_HOSTS" in move("https://old.example/x.git"), "without an address nothing says which host the token was for: list it"
-    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token", "GIT_PAT_ALLOWED_HOSTS": "Trusted.Example"}
-    assert move("https://trusted.example/z.git") == "saved", "a host the operator listed may receive it (case-insensitive)"
-    con.registry._env = {}
-    assert move("https://anywhere.example/z.git") == "saved", "no token, nothing to protect"
+def _config_for(con: Console, url: str | None):
+    runtime = con.registry.get("main")
+    assert runtime is not None
+    return runtime.config.model_copy(update={"git_url": url}) if hasattr(runtime.config, "model_copy") else runtime.config
 
 
-def test_a_secret_file_token_is_held_back_the_same_way(tmp_path):
-    from obsidian_share.vault.registry import VaultConfig  # noqa: F401 - the config type the helper takes
-
+def test_an_environment_or_secret_file_token_is_released_only_to_a_listed_host_at_the_moment_it_is_used(tmp_path):
+    """The token carries no host of its own. Checking once, when an address is saved, would miss a token that appears
+    later or an address changed some other way: the rule is applied where the token is handed over."""
     con = Console(tmp_path)
     con.create("main")
     secrets = tmp_path / "secrets"
     secrets.mkdir()
-    (secrets / "git_pat_main").write_text("a-secret-file-token\n", encoding="utf-8")
     con.registry._secrets_dir = secrets
-    config = con.registry.get("main").config
-    assert con.registry.ambient_token_blocks_host(config, "elsewhere.example") is True
-    assert con.registry.ambient_token_blocks_host(config, None) is False
+    config = _config_for(con, None)
+
+    def token_for(url: str) -> str | None:
+        auth = con.registry.auth_for(config, url)
+        return auth.credential.token if auth else None
+
+    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token"}
+    assert token_for("https://old.example/x.git") is None, "no list: nothing is released (fail closed)"
+    con.registry._env = {"GIT_PAT_MAIN": "an-environment-token", "GIT_PAT_ALLOWED_HOSTS": "Old.Example"}
+    assert token_for("https://old.example/x.git") == "an-environment-token", "listed (case-insensitive)"
+    assert token_for("https://evil.example/y.git") is None, "a host nobody listed never receives it, however it got there"
+    con.registry._env = {"GIT_PAT_ALLOWED_HOSTS": "old.example"}
+    assert token_for("https://old.example/x.git") is None, "premise: no token at all"
+    (secrets / "git_pat_main").write_text("a-secret-file-token\n", encoding="utf-8")  # it appears AFTER the address was saved
+    assert token_for("https://old.example/x.git") == "a-secret-file-token"
+    assert token_for("https://evil.example/y.git") is None, "and it still does not reach a host that is not listed"
 
 
 def test_clearing_the_address_also_drops_the_token_stored_for_it(tmp_path, monkeypatch):
@@ -301,8 +272,8 @@ def test_clearing_the_address_also_drops_the_token_stored_for_it(tmp_path, monke
 
 
 def test_a_listed_host_is_tested_with_the_environment_token_so_a_private_repository_can_be_saved(tmp_path, monkeypatch):
-    """The guard lets an environment token follow the vault only to a host the operator listed. That is exactly the
-    token a private repository needs for its connection test: it must not be switched off there. (The connection test
+    """An environment token is released to a host the operator listed, and that is exactly the token a private
+    repository needs for its connection test: it must not be switched off there. (The connection test
     is replaced, but by one that resolves the credential the way the real one does, so what it is handed is checked.)"""
     con = Console(tmp_path)
     con.create("main")  # no address at all
@@ -311,8 +282,8 @@ def test_a_listed_host_is_tested_with_the_environment_token_so_a_private_reposit
     con.registry._env = {"GIT_PAT_MAIN": "an-environment-token", "GIT_PAT_ALLOWED_HOSTS": "private.example"}
     tried: list[str | None] = []
 
-    def resolving_test(config, url, branch=None, *, ambient=True):
-        auth = con.registry.auth_for(config, url, ambient=ambient)
+    def resolving_test(config, url, branch=None):
+        auth = con.registry.auth_for(config, url)
         tried.append(auth.credential.token if auth else None)
         return (auth is not None, "ok" if auth else "접근 권한이 없습니다")
 
