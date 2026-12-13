@@ -28,6 +28,7 @@ CSP = (
 )
 _VAULT_PREFIX = re.compile(r"^/(v/[^/]+)(?:/|$)")
 _API_PATH = re.compile(r"^(?:/v/[^/]+)?/api/")
+MAX_ADMIN_BODY = 256 * 1024
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -68,6 +69,12 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+        if (request.url.path == "/admin" or request.url.path.startswith("/admin/")) and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            length = request.headers.get("content-length", "")
+            if not length.isdigit():
+                return JSONResponse({"detail": "Content-Length가 필요합니다"}, status_code=411)
+            if int(length) > MAX_ADMIN_BODY:  # refused before any form parsing buffers it
+                return JSONResponse({"detail": "요청이 너무 큽니다"}, status_code=413)
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)

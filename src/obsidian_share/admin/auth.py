@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from itsdangerous import BadSignature, TimestampSigner, URLSafeTimedSerializer
-from sqlalchemy import Boolean, delete, exists, func, insert, literal, select
+from sqlalchemy import Boolean, case, delete, exists, func, insert, literal, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from obsidian_share.core import security
@@ -28,6 +30,9 @@ USER_IP_THRESHOLD = 5
 IP_THRESHOLD = 30
 LOGIN_CSRF_MAX_AGE = 3600
 MAX_USERNAME = 64
+MAX_PARALLEL_HASHES = 4  # argon2 uses ~64 MiB each: bound the work an unauthenticated flood can start
+HASH_WAIT_SECONDS = 5.0
+LOOKALIKE_SCRIPTS = frozenset({"LATIN", "CYRILLIC", "GREEK"})
 _USERNAME = re.compile(r"[\w.@-]+")
 
 
@@ -60,7 +65,8 @@ def _clock_serializer(secret: bytes, clock: Callable[[], datetime]) -> URLSafeTi
 
 
 def normalise_username(username: str) -> str:
-    return unicodedata.normalize("NFC", username).strip()
+    """NFKC folds compatibility forms (fullwidth ａ -> a) and composes Hangul jamo (NFD -> NFC)."""
+    return unicodedata.normalize("NFKC", username).strip()
 
 
 def username_key(username: str) -> str:
@@ -71,6 +77,9 @@ def validate_username(username: str) -> str:
     cleaned = normalise_username(username)
     if not cleaned or len(cleaned) > MAX_USERNAME or not _USERNAME.fullmatch(cleaned):
         raise ValueError("사용자명은 1~64자의 글자, 숫자, '.', '_', '-', '@'만 쓸 수 있습니다")
+    scripts = {unicodedata.name(ch, "").split(" ")[0] for ch in cleaned if ch.isalpha()}
+    if len(scripts & LOOKALIKE_SCRIPTS) > 1:
+        raise ValueError("라틴·키릴·그리스 문자를 한 사용자명에 섞을 수 없습니다 (비슷하게 생긴 문자로 계정을 사칭하는 것을 막기 위함)")
     return cleaned
 
 
@@ -86,6 +95,11 @@ class AuthService:
         self._clock = clock
         key = derive_fernet_key(settings.secret_key.get_secret_value(), info=b"login-csrf")
         self._csrf = _clock_serializer(key, clock)
+        self._hash_slots = threading.BoundedSemaphore(MAX_PARALLEL_HASHES)
+
+    def set_hash_slots(self, count: int) -> None:
+        """Replace the concurrency limit for password hashing (tests, tuning)."""
+        self._hash_slots = threading.BoundedSemaphore(count)
 
     # ---- first run -----------------------------------------------------------------------
     def has_users(self) -> bool:
@@ -128,18 +142,24 @@ class AuthService:
 
     @staticmethod
     def _register_failure(session: Session, keys: Sequence[tuple[str, int]], now: datetime) -> None:
+        """Count a failure with ONE atomic upsert per key. A read-modify-write here loses updates
+        under concurrency (40 parallel guesses were counted as ~24), letting a burst slip past the lock."""
+        stale = now - THROTTLE_DECAY
         for key, threshold in keys:
-            row = session.get(LoginThrottle, key)
-            if row is None:
-                row = LoginThrottle(key=key, failures=0, updated_at=now)
-                session.add(row)
-            if now - row.updated_at > THROTTLE_DECAY:
-                row.failures, row.locked_until = 0, None
-            row.failures += 1
-            row.updated_at = now
-            if row.failures >= threshold:
-                seconds = min(MAX_LOCK_SECONDS, BASE_LOCK_SECONDS * 2 ** (row.failures - threshold))
-                row.locked_until = now + timedelta(seconds=seconds)
+            expired = LoginThrottle.updated_at < stale
+            statement = sqlite_insert(LoginThrottle).values(key=key, failures=1, updated_at=now)
+            statement = statement.on_conflict_do_update(
+                index_elements=[LoginThrottle.key],
+                set_={
+                    "failures": case((expired, 1), else_=LoginThrottle.failures + 1),
+                    "locked_until": case((expired, None), else_=LoginThrottle.locked_until),
+                    "updated_at": now,
+                },
+            ).returning(LoginThrottle.failures)
+            failures = session.execute(statement).scalar_one()
+            if failures >= threshold:
+                seconds = min(MAX_LOCK_SECONDS, BASE_LOCK_SECONDS * 2 ** min(failures - threshold, 30))
+                session.execute(update(LoginThrottle).where(LoginThrottle.key == key).values(locked_until=now + timedelta(seconds=seconds)))
 
     def throttled(self, key: str, threshold: int) -> bool:
         """Is a free-form throttle key (e.g. setup attempts from one address) currently locked?"""
@@ -152,7 +172,26 @@ class AuthService:
             session.commit()
 
     # ---- login / sessions -----------------------------------------------------------------------
-    def login(self, username: str, password: str, *, ip: str, user_agent: str | None) -> LoginOutcome:
+    def canonical_username(self, username: str) -> str | None:
+        """The stored spelling of an existing account, else None (for audit rows: never log raw input)."""
+        with self._factory() as session:
+            return session.scalar(select(User.username).where(User.username_key == username_key(username)))
+
+    def login_locked(self, username: str, ip: str) -> bool:
+        with self._factory() as session:
+            return self._is_locked(session, self._keys(username_key(username), ip), self._clock())
+
+    def login(
+        self, username: str, password: str, *, ip: str, user_agent: str | None, wait_seconds: float = HASH_WAIT_SECONDS
+    ) -> LoginOutcome:
+        if not self._hash_slots.acquire(timeout=wait_seconds):
+            return LoginOutcome(False, None, "busy")
+        try:
+            return self._login(username, password, ip=ip, user_agent=user_agent)
+        finally:
+            self._hash_slots.release()
+
+    def _login(self, username: str, password: str, *, ip: str, user_agent: str | None) -> LoginOutcome:
         now = self._clock()
         key = username_key(username)
         keys = self._keys(key, ip)
@@ -233,6 +272,8 @@ class AuthService:
             if user is None or not security.verify_password(user.password_hash, current):
                 raise ValueError("현재 비밀번호가 올바르지 않습니다")
             security.validate_password(new, username=user.username)
+            if security.verify_password(user.password_hash, new):
+                raise ValueError("새 비밀번호는 현재(임시) 비밀번호와 달라야 합니다")
             user.password_hash = security.hash_password(new)
             user.password_changed_at = self._clock()
             user.must_change_password = False

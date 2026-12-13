@@ -103,13 +103,19 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
         if not state.auth.verify_login_csrf(csrf_token):
             raise HTTPException(status_code=403, detail="보안 토큰이 올바르지 않습니다. 페이지를 새로 고친 뒤 다시 시도하세요")
         ip = request_ip(request)
+        was_locked = state.auth.login_locked(username, ip)
         outcome = state.auth.login(username, password, ip=ip, user_agent=request.headers.get("user-agent"))
-        actor = normalise_username(username)[:64] or "unknown"
+        if outcome.reason == "busy":
+            return page(request, "admin/login.html", status_code=429, csrf_token=state.auth.login_csrf_token(), error="요청이 몰려 있습니다. 잠시 후 다시 시도하세요.")
+        # never log what was typed in the username box (people paste passwords there); attempts made
+        # during a lock are not recorded at all, so an attacker cannot flood the audit log
+        actor = state.auth.canonical_username(username) or "unknown"
         if not outcome.ok or outcome.session_id is None:
-            state.audit.record(actor, "auth.login_failed", ip=ip)
+            if not was_locked:
+                state.audit.record(actor, "auth.login_failed", ip=ip)
             return page(
                 request, "admin/login.html", status_code=401,
-                csrf_token=state.auth.login_csrf_token(), error=GENERIC_LOGIN_ERROR, username=actor,
+                csrf_token=state.auth.login_csrf_token(), error=GENERIC_LOGIN_ERROR, username=normalise_username(username)[:64],
             )
         state.audit.record(actor, "auth.login", ip=ip)
         response = RedirectResponse("/admin/", status_code=303)

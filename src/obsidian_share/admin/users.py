@@ -18,7 +18,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from obsidian_share.admin.auth import username_key, validate_username
 from obsidian_share.core import security
-from obsidian_share.db.models import AuthSession, User, utcnow
+from obsidian_share.db.models import ApiToken, AuthSession, User, utcnow
 
 ROLES = ("admin", "operator")
 LAST_ADMIN = "마지막 관리자는 강등·비활성화·삭제할 수 없습니다. 먼저 다른 관리자를 만드세요"
@@ -121,6 +121,8 @@ class UserService:
             user.password_changed_at = self._clock()
             user.must_change_password = True
             session.execute(delete(AuthSession).where(AuthSession.user_id == user_id))
+            # a reset usually means "this account may be compromised": tokens the holder minted must die too
+            session.execute(update(ApiToken).where(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)).values(revoked_at=self._clock()))
             session.commit()
 
     def delete(self, user_id: str, *, actor_id: str) -> None:

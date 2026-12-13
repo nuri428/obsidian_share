@@ -163,12 +163,13 @@ class TokenService:
             row = session.scalar(
                 select(ApiToken).options(joinedload(ApiToken.user), joinedload(ApiToken.vaults)).where(ApiToken.token_hash == hash_token(plain))
             )
-            if row is None or self._status(row, now) != "active" or not row.user.is_active or not row.vaults:
+            reachable = frozenset(v.slug for v in row.vaults if v.enabled) if row is not None else frozenset()
+            if row is None or self._status(row, now) != "active" or not row.user.is_active or not reachable:
                 return None
             if row.last_used_at is None or now - row.last_used_at >= LAST_USED_INTERVAL:
                 row.last_used_at = now
                 session.commit()
             return TokenInfo(
                 token_id=row.id, name=row.name, owner_id=row.user_id, owner=row.user.username,
-                scopes=frozenset(row.scopes), vault_slugs=frozenset(v.slug for v in row.vaults),
+                scopes=frozenset(row.scopes), vault_slugs=reachable,
             )

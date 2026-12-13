@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-import shutil
+import sqlite3
 import time
 from pathlib import Path
 
@@ -45,6 +45,14 @@ def _database_file(url: str) -> Path | None:
     return Path(parsed.database)
 
 
+def _backup_sqlite(source: Path, target: Path) -> None:
+    """Consistent copy including data still in the WAL (a plain file copy would miss it)."""
+    with sqlite3.connect(source) as src, sqlite3.connect(target) as dst:
+        src.backup(dst)
+    dst.close()
+    src.close()
+
+
 def upgrade(url: str) -> None:
     """Bring the database to the latest revision. An existing database that is not already
     current is copied to ``<db>.bak-<revision>-<time>`` first, so a bad migration can be undone."""
@@ -53,6 +61,6 @@ def upgrade(url: str) -> None:
         current = current_revision(url)
         if current != head_revision():
             backup = file.with_name(f"{file.name}.bak-{current or 'unversioned'}-{int(time.time())}")
-            shutil.copy2(file, backup)
+            _backup_sqlite(file, backup)
             log.info("database backed up to %s before migrating", backup.name)
     command.upgrade(_config(url), "head")

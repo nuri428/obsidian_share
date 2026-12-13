@@ -19,6 +19,9 @@ MIN_DISTINCT_CHARS = 10
 _PLACEHOLDERS = ("change", "secret", "password", "example", "default", "todo", "replace", "your-", "xxxx")
 
 
+MIN_SETUP_TOKEN_LENGTH = 16
+
+
 class AppSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -30,6 +33,19 @@ class AppSettings(BaseSettings):
     vaults_root: Path | None = None
     vault_path: Path | None = None
     trusted_proxies: str = ""
+
+    @field_validator("setup_token", mode="before")
+    @classmethod
+    def _setup_token_not_blank(cls, value: object) -> object:
+        """``SETUP_TOKEN=`` (empty) must DISABLE setup, never match an empty guess."""
+        if value is None:
+            return None
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else str(value)
+        if not raw.strip():
+            return None
+        if len(raw) < MIN_SETUP_TOKEN_LENGTH:
+            raise ValueError(f"SETUP_TOKEN must be at least {MIN_SETUP_TOKEN_LENGTH} characters (or unset to disable setup)")
+        return value
 
     @field_validator("secret_key")
     @classmethod
