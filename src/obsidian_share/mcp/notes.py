@@ -13,14 +13,16 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Mapping
+import unicodedata
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 from obsidian_share.vault.index import MAX_NOTE_BYTES
 from obsidian_share.vault.links import MD_LINK, REF_DEF, candidates, parse_target, relative_href
-from obsidian_share.vault.parser import heading_title
+from obsidian_share.vault.parser import heading_title, markdown_hrefs
 from obsidian_share.vault.paths import PathError, resolve_in_vault
 from obsidian_share.vault.walk import read_regular_file
 
@@ -169,107 +171,6 @@ def append_text(text: str, addition: str, heading: str | None = None, *, list_he
 
 
 # ---- standard markdown links ----------------------------------------------------------------------
-_BACKTICKS = re.compile(r"`+")
-# Block containers whose markers precede a fence or code: blockquote ">" and list markers ("-", "1.").
-_CONTAINER = re.compile(r"^(?:[ \t]*>[ ]?|[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ ])*")
-_FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})(.*)$")
-_HR = re.compile(r"^[ ]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$")
-_ATX_LINE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
-# a code span cannot reach across a paragraph, a list item, a heading or a quote
-_SPAN_BARRIER = re.compile(r"\n[ \t]*(?:\n|[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}(?:[ \t]|\n)|>)")
-_WIKI_SPAN = re.compile(r"!?\[\[[^\[\]\n]{1,300}\]\]")
-_INLINE_MATH = re.compile(r"(?<![\\$])\$(?!\s)[^$\n]{1,500}?(?<!\s)\$(?![\d$])")
-_RUN_LOOKAHEAD = 40  # code spans are looked for among the next few backtick runs only: keeps this linear
-
-
-def _blank_out(chars: list[str], start: int, end: int) -> None:
-    for i in range(start, end):
-        if chars[i] != "\n":
-            chars[i] = "\x00"
-
-
-def mask_code(text: str) -> str:
-    """``text`` with everything that is NOT a Markdown link blanked out (same length, NUL): fenced code
-    (also inside blockquotes and list items; a fence closes with the same character, at least as long, on a
-    line of its own and indented by at most 3 more spaces; an unclosed one runs to the end), indented code,
-    ``$$`` and ``$...$`` math, code spans (a backtick run closed by a run of EXACTLY the same length in the
-    same paragraph) and ``[[wikilinks]]`` (``[[a]](x.md)`` is a wikilink followed by text). A link whose TEXT
-    contains code or a wikilink is still a link: only the code is blanked.
-
-    This must never UNDER-mask (``move_note`` would edit code). Over-masking is safe: the meaning check of
-    ``move_note`` then reports the link instead of rewriting it."""
-    chars = list(text)
-    offset, fence, in_math = 0, None, False
-    prev_boundary, in_indented = True, False  # prev_boundary: the previous line was blank, a heading, a rule or a closer
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        container = _CONTAINER.match(body)
-        inner = body[container.end():] if container else body
-        blank = not body.strip()
-        masked = boundary = False
-        if fence is not None:
-            masked = True
-            closer = inner.strip()
-            if closer and len(closer) >= fence[1] and set(closer) == {fence[0]} and len(inner) - len(inner.lstrip(" ")) <= fence[2] + 3:
-                fence, boundary = None, True
-        elif in_math:
-            masked = True
-            if inner.strip().endswith("$$"):
-                in_math, boundary = False, True
-        else:
-            opened = _FENCE_OPEN.match(inner.lstrip(" \t"))
-            if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
-                fence, masked, in_indented = (opened.group(1)[0], len(opened.group(1)), len(inner) - len(inner.lstrip(" "))), True, False
-            elif inner.lstrip().startswith("$$"):
-                masked, in_indented = True, False
-                in_math = not (inner.strip().endswith("$$") and len(inner.strip()) > 2)
-            elif inner.startswith(("    ", "\t")) and (prev_boundary or in_indented or bool(container and container.end())):
-                masked, in_indented = True, True
-            elif not blank:
-                in_indented = False
-                boundary = bool(_ATX_LINE.match(inner) or _HR.match(inner))
-        prev_boundary = blank or boundary
-        if masked:
-            _blank_out(chars, offset, offset + len(body))
-        offset += len(line)
-    flat = "".join(chars)
-    runs = [(m.start(), m.end()) for m in _BACKTICKS.finditer(flat)]
-    k = 0
-    while k < len(runs):
-        start, end = runs[k]
-        length = end - start
-        for j in range(k + 1, min(k + 1 + _RUN_LOOKAHEAD, len(runs))):
-            if _SPAN_BARRIER.search(flat, end, runs[j][0]):
-                break
-            if runs[j][1] - runs[j][0] == length:
-                _blank_out(chars, start, runs[j][1])
-                k = j
-                break
-        k += 1
-    flat = "".join(chars)
-    for pattern in (_INLINE_MATH, _WIKI_SPAN):
-        for match in pattern.finditer(flat):
-            _blank_out(chars, match.start(), match.end())
-    return "".join(chars)
-
-
-def _escaped(text: str, position: int) -> bool:
-    """Is the character at ``position`` backslash-escaped (an odd number of backslashes before it)?"""
-    count = 0
-    while position - count > 0 and text[position - count - 1] == "\\":
-        count += 1
-    return count % 2 == 1
-
-
-def _is_definition_start(text: str, start: int) -> bool:
-    """A reference definition cannot interrupt a paragraph: it needs a blank line, a heading, a rule, another
-    definition or the start of the text before it."""
-    if start == 0:
-        return True
-    previous = text[text.rfind("\n", 0, start - 1) + 1 : start - 1]
-    return not previous.strip() or bool(REF_DEF.match(previous) or _ATX_LINE.match(previous) or _HR.match(previous))
-
-
 _CONTROL = re.compile(r"[\x00-\x20\x7f]")
 
 
@@ -299,6 +200,19 @@ def _written_destination(href: str, raw: str) -> str:
     return f"<{written}>" if bracketed else written
 
 
+class _Edit(NamedTuple):
+    start: int
+    end: int
+    written: str
+    definition: bool  # a reference definition: one edit may change several links
+
+
+def _apply(text: str, edits: Sequence[_Edit]) -> str:
+    for edit in sorted(edits, reverse=True):
+        text = text[: edit.start] + edit.written + text[edit.end :]
+    return text
+
+
 def rewrite_markdown_links(
     text: str,
     *,
@@ -312,16 +226,24 @@ def rewrite_markdown_links(
 
     ``old_path``/``new_path`` is where the note holding the links lived and now lives (equal for a note that
     merely LINKS to the moved one); ``moved`` maps old to new vault paths of the files being moved;
-    ``exists`` returns the stored spelling of an existing note or attachment, else None. Only links that
-    resolved before are touched. Code is left alone. Edits are made by position on the original text, so
-    nothing else in the note changes.
+    ``exists`` returns the stored spelling of an existing note or attachment, else None.
+
+    Candidate destinations are found by position with a regular expression, and every edit is then PROVEN with
+    the renderer's own parser: it is kept only if, afterwards, the note's link list differs exactly where the
+    edit was made and each changed link still means the same file (at its new place). Text that only looks
+    like a link (code, math, escapes, comments, front matter, wikilinks followed by parentheses...) does not
+    change the link list, so it is never edited. A note too big for the parser is not rewritten at all:
+    ``move_note`` reports its links instead of guessing.
     """
     if "](" not in text and "]:" not in text:
         return text
-    masked = mask_code(text)
-    edits: list[tuple[int, int, str]] = []
+    before = markdown_hrefs(text)
+    if before is None:
+        return text
+    moving = new_path != old_path  # the note's OWN links: a PDF or an archive it links to must follow it too
+    edits: list[_Edit] = []
 
-    def retarget(start: int, end: int, *, only_notes: bool) -> None:
+    def retarget(start: int, end: int, *, only_notes: bool, definition: bool) -> None:
         raw = text[start:end]
         target = parse_target(raw)
         if target is None or (only_notes and not target.path.lower().endswith(".md")):
@@ -330,29 +252,57 @@ def rewrite_markdown_links(
         if resolved is None:
             return
         final = moved.get(resolved, resolved)
-        if final == resolved and new_path == old_path:
+        if final == resolved and not moving:
             return
         href = "/" + final if target.rooted else relative_href(new_path, final)
         if href == target.path:
             return
-        edits.append((start, end, _written_destination(href, raw)))
-
-    moving = new_path != old_path  # the note's OWN links: a PDF or an archive it links to must follow it too
+        edits.append(_Edit(start, end, _written_destination(href, raw), definition))
 
     def scan(lo: int, hi: int) -> None:
-        for match in MD_LINK.finditer(masked, lo, hi):
-            if _escaped(text, match.start()):
-                continue  # \\[x](y.md) is text, not a link
-            retarget(match.start(3), match.end(3), only_notes=match.group(1) != "!" and not moving)
+        for match in MD_LINK.finditer(text, lo, hi):
+            retarget(match.start(3), match.end(3), only_notes=match.group(1) != "!" and not moving, definition=False)
             scan(match.start(2), match.end(2))  # an image inside the link text
 
     scan(0, len(text))
-    for match in REF_DEF.finditer(masked):
-        if _is_definition_start(masked, match.start()):
-            retarget(match.start(1), match.end(1), only_notes=False)
-    for start, end, written in sorted(edits, reverse=True):
-        text = text[:start] + written + text[end:]
-    return text
+    for match in REF_DEF.finditer(text):
+        retarget(match.start(1), match.end(1), only_notes=False, definition=True)
+    if not edits:
+        return text
+
+    def after_move(path: str) -> str | None:
+        """``exists`` as the vault will look once the moved files are at their new places."""
+        found = exists(path)
+        folded = unicodedata.normalize("NFC", path).casefold()
+        for new in moved.values():
+            if unicodedata.normalize("NFC", new).casefold() == folded:
+                return new
+        return None if found in moved else found
+
+    def first(paths: list[str], present: Callable[[str], str | None]) -> str | None:
+        return next((found for p in paths if (found := present(p))), None)
+
+    def proven(patched: str) -> list[int] | None:
+        """Indexes of the links the edit(s) changed, if each still means the same file; else None."""
+        after = markdown_hrefs(patched)
+        if after is None or len(after) != len(before):
+            return None
+        changed = [i for i, (a, b) in enumerate(zip(after, before, strict=True)) if a != b]
+        for i in changed:
+            old, new = parse_target(before[i][0]), parse_target(after[i][0])
+            if old is None or new is None:
+                return None
+            resolved = first(candidates(old_path, old), exists)
+            if resolved is None or first(candidates(new_path, new), after_move) != moved.get(resolved, resolved):
+                return None
+        return changed or None
+
+    # all at once (one extra parse): fine when every edit is an inline link that changed exactly one link
+    changed = proven(_apply(text, edits))
+    if changed is not None and not any(e.definition for e in edits) and len(changed) == len(edits):
+        return _apply(text, edits)
+    # otherwise one by one: the ones that did not change a link (code, math, ...) are dropped
+    return _apply(text, [edit for edit in edits if proven(_apply(text, [edit])) is not None])
 
 
 # ---- links ----------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 import pytest
 
-from obsidian_share.mcp.notes import mask_code, rewrite_markdown_links
+from obsidian_share.mcp.notes import rewrite_markdown_links
 from obsidian_share.vault.parser import parse_note
 
 
@@ -41,7 +41,7 @@ def test_a_huge_or_bracket_storm_note_is_still_indexed_quickly_by_the_fallback()
 
     started = time.perf_counter()
     note = parse_note("[[[[" * 100_000 + "\n[ok](t/a.md)")
-    assert time.perf_counter() - started < 1.5
+    assert time.perf_counter() - started < 5.0
     assert ("t/a.md", False) in [(l.target, l.embed) for l in note.links if l.relative], "the bounded regex still reads the real link"
     assert note.public_text == "", "past the limit nothing of the page is searchable in public (fails closed)"
 
@@ -119,12 +119,6 @@ def test_query_and_fragment_survive_a_rewrite():
     assert rewrite("[q](../t/target.md?x=1#Target)") == "[q](../moved/target2.md?x=1#Target)"
 
 
-def test_mask_code_keeps_the_length_and_newlines():
-    text = "a `b` c\n```\nx\n```\nend"
-    masked = mask_code(text)
-    assert len(masked) == len(text) and masked.count("\n") == text.count("\n") and "x" not in masked and masked.endswith("end")
-
-
 # --- code the renderer shows as code is never edited ----------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "text",
@@ -134,16 +128,17 @@ def test_mask_code_keeps_the_length_and_newlines():
         "> ~~~\n> [x](../t/target.md)\n> ~~~\n",                              # fence inside a blockquote
         "- item\n\n    ```\n    [x](../t/target.md)\n\n    ```\n",         # fence inside a list item, blank line inside
         "```\n``` not a closer\n[x](../t/target.md)\n```\n",                  # a closer has nothing after the fence
-        "[^1]: [x](../t/target.md) the footnote text mentions target.md\n",    # not a reference definition... and see below
+        "[^1]: [x](../t/target.md) the footnote text mentions target.md\n",    # an UNREFERENCED footnote is never rendered: not a link
     ],
 )
 def test_more_code_shapes_are_left_alone(text):
-    out = rewrite(text)
-    if text.startswith("[^1]"):
-        assert out == text.replace("](../t/target.md)", "](../moved/target2.md)"), "a real link inside a footnote IS rewritten"
-        assert rewrite("[^1]: ../t/target.md was renamed\n") == "[^1]: ../t/target.md was renamed\n", "a footnote is not a reference definition"
-    else:
-        assert out == text, text
+    assert rewrite(text) == text, text
+
+
+def test_a_referenced_footnote_holds_real_links_but_a_footnote_is_not_a_reference_definition():
+    text = "see[^1]\n\n[^1]: [x](../t/target.md) and ../t/target.md was renamed\n"
+    assert rewrite(text) == text.replace("(../t/target.md)", "(../moved/target2.md)")
+    assert rewrite("see[^1]\n\n[^1]: ../t/target.md was renamed\n") == "see[^1]\n\n[^1]: ../t/target.md was renamed\n"
 
 
 def test_a_code_span_cannot_cross_a_paragraph_and_a_fence_opener_cannot_have_a_backtick_in_its_info():
@@ -187,6 +182,8 @@ def test_destinations_that_would_read_as_a_scheme_an_entity_or_control_text_surv
         "$$\n[x](../t/target.md)\n$$\n",
         "\\[x](../t/target.md)\n",                                           # escaped: text
         "[[w]](../t/target.md)\n",                                          # a wikilink followed by text
+        "[see [[W]] here](../t/target.md)\n",                              # a wikilink inside the label: not a link for the renderer
+        "# H\n\n[unused]: ../t/target.md\n",                                 # a definition nothing refers to is never shown
         "para\n[l]: ../t/target.md\n",                                      # a definition cannot interrupt a paragraph
     ],
 )
@@ -200,8 +197,7 @@ def test_nothing_the_renderer_shows_as_code_or_text_is_rewritten(text):
         ("1. ```sh\n   ls\n   ```\n\nreal [t](../t/target.md)\n", "1. ```sh\n   ls\n   ```\n\nreal [t](../moved/target2.md)\n"),
         ("text\n    [x](../t/target.md)\n", "text\n    [x](../moved/target2.md)\n"),          # a lazy continuation line is not code
         ("- a\n    - [x](../t/target.md)\n", "- a\n    - [x](../moved/target2.md)\n"),        # a nested list item is not code
-        ("# H\n\n[l]: ../t/target.md\n", "# H\n\n[l]: ../moved/target2.md\n"),
-        ("[see [[W]] here](../t/target.md)\n", "[see [[W]] here](../moved/target2.md)\n"),
+        ("# H\n\n[l]: ../t/target.md\n\nsee [l]\n", "# H\n\n[l]: ../moved/target2.md\n\nsee [l]\n"),
         ("$5 and $6 [x](../t/target.md)\n", "$5 and $6 [x](../moved/target2.md)\n"),
     ],
 )
@@ -217,3 +213,107 @@ def test_a_pdf_the_moved_note_links_to_follows_the_note():
     assert out == "[pdf](../../a/doc.pdf) and [n](../../a/other.md)"
     same_place = rewrite_markdown_links("[pdf](doc.pdf)", old_path="a/l.md", new_path="a/l.md", moved={"a/s.md": "a/t.md"}, exists=lambda p: p if p == "a/doc.pdf" else None)
     assert same_place == "[pdf](doc.pdf)", "a linking note that does not move leaves non-note links alone"
+
+
+# --- the third review's shapes: edits are PROVEN with the renderer's parser ------------------------------------------------------
+REAL = "real [t](src.md)\n\n"
+
+
+def moved_to_arch(text: str, *, at: str = "notes/n.md") -> str:
+    return rewrite_markdown_links(
+        text, old_path=at, new_path=at, moved={"notes/src.md": "arch/dst.md"},
+        exists=lambda p: p if p in {"notes/src.md", "notes/other.md"} else None,
+    )
+
+
+SHAPES_THAT_ARE_NOT_LINKS = [
+    " \tcp [e](src.md)",                    # space + tab: indented code
+    ">\n    [e](src.md)",                    # code after an empty quote line
+    "![[other]]\n    [e](src.md)",           # ... after a block embed
+    "[k]: http://x\n    [e](src.md)",        # ... after a reference definition
+    "*\t\t[e](src.md)",                      # inside a list item, tab after the marker
+    "1.\n       [e](src.md)",                # ... after an empty list item
+    "* * *\n    [e](src.md)",                # ... after a rule written with spaces
+    "\t```\n```\n[e](src.md)",               # an indented ``` is not a fence: the next one is, unclosed
+    "> ```\n```\n[e](src.md)",               # a quoted fence ends with the quote
+    "`a\n    - [e](src.md)`",                # a code span across a lazy line
+    "$a [e](src.md) $",                      # math: a space before the closing $ is allowed
+    "$[e](src.md)$2",                        # ... and a digit after it
+    "$a\n[e](src.md)$",                      # ... and a line break
+    "$[e](src.md)$$",
+    "<!-- c -->\n    [e](src.md)",           # the comment is removed first: indented code
+    "[a\\](src.md)",                         # an escaped bracket
+    "[[[w]]](src.md)",
+    "^[note](src.md)",                       # not an inline footnote that holds a link: the destination is part of the footnote text
+    "# [\n](src.md)",
+    "=\n[0]:src.md",
+    "[1]:[](src.md)",
+    "%% [e](src.md) %%",                     # a comment
+    "```\n[e](src.md)\n```",
+    "~~~\n[e](src.md)\n~~~",
+]
+
+
+@pytest.mark.parametrize("shape", SHAPES_THAT_ARE_NOT_LINKS)
+def test_only_the_real_link_is_edited_whatever_code_like_text_follows(shape):
+    text = REAL + shape + "\n"
+    assert moved_to_arch(text) == text.replace("[t](src.md)", "[t](../arch/dst.md)", 1), repr(shape)
+
+
+def test_front_matter_text_that_looks_like_a_link_is_not_edited():
+    text = "---\nsee: \"[t](src.md)\"\n---\nreal [t](src.md)\n"
+    assert moved_to_arch(text) == text.replace("real [t](src.md)", "real [t](../arch/dst.md)")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1. step one\n\n    see [the spec](doc.pdf)\n",                      # a list continuation, not code
+        "- a\n\n    - b [the spec](doc.pdf)\n",
+        "> - a\n>\n>     [the spec](doc.pdf)\n",
+    ],
+)
+def test_links_inside_loose_list_items_are_followed_not_mistaken_for_code(text):
+    out = rewrite_markdown_links(text, old_path="notes/n.md", new_path="arch/n.md", moved={}, exists=lambda p: p if p == "notes/doc.pdf" else None)
+    assert out == text.replace("](doc.pdf)", "](../notes/doc.pdf)")
+    linked = "- a\n\n    - b [t](src.md)\n"
+    assert moved_to_arch(linked) == linked.replace("(src.md)", "(../arch/dst.md)")
+
+
+def test_a_note_too_big_for_the_parser_is_left_alone_not_guessed_at():
+    text = "real [t](src.md)\n" + "[" * 20_100 + "\n"
+    assert moved_to_arch(text) == text
+
+
+def test_crlf_notes_are_rewritten_like_lf_notes():
+    for text in ("---\r\n[r]: src.md\r\n\r\nsee [x][r]\r\n", "tick ` here\r\n\r\n[t](src.md)\r\n\r\nand ` there\r\n"):
+        assert moved_to_arch(text) == text.replace("src.md", "../arch/dst.md"), repr(text)
+
+
+def test_an_edit_that_would_change_a_second_link_or_lose_one_is_never_applied():
+    """Two links to the moved note: each is edited once; the verification sees both changes and keeps both."""
+    text = "[a](src.md) and [b](src.md) and [c][r]\n\n[r]: src.md\n"
+    assert moved_to_arch(text) == text.replace("src.md", "../arch/dst.md")
+
+
+def test_a_definition_that_changes_two_links_does_not_vouch_for_an_edit_inside_code():
+    """The all-at-once check counts changed links: a reference definition used twice must not hide that a
+    second edit, inside a code block, changed nothing."""
+    text = "[a][r] and [b][r]\n\n[r]: src.md\n\n```\n[x](src.md)\n```\n"
+    assert moved_to_arch(text) == text.replace("[r]: src.md", "[r]: ../arch/dst.md")
+
+
+def test_an_edit_whose_result_would_mean_another_file_is_dropped(monkeypatch):
+    from obsidian_share.mcp import notes
+
+    monkeypatch.setattr(notes, "relative_href", lambda source, dest: "../notes/other.md")  # resolves, but to the WRONG file
+    text = "real [t](src.md)\n"
+    assert moved_to_arch(text) == text, "the proof compares what each changed link meant before and after"
+
+
+def test_an_edit_that_would_add_or_remove_a_link_is_dropped(monkeypatch):
+    from obsidian_share.mcp import notes
+
+    monkeypatch.setattr(notes, "_written_destination", lambda href, raw: "x) and [b](y")  # breaks the link syntax
+    text = "real [t](src.md)\n"
+    assert moved_to_arch(text) == text

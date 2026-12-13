@@ -168,3 +168,8 @@ def test_a_bare_image_name_prefers_the_copy_inside_the_published_folder(tmp_path
     assert snap.public_assets() == frozenset({"wiki/deep/er/pic.png"}), "the shorter private path must not shadow the one the site can serve"
     assert snap.resolve_public_asset("pic.png") == "wiki/deep/er/pic.png"
     assert wiki_lint(snap)["unserved_assets"] == []
+
+
+def test_an_unserved_image_embedded_twice_by_one_page_is_reported_once(tmp_path):
+    snap = _vault(tmp_path, {"wiki/index.md": "# I\n![a](../raw/scan.png) and again ![b](../raw/scan.png)\n", "raw/scan.png": b"x"})
+    assert wiki_lint(snap)["unserved_assets"] == [{"path": "wiki/index.md", "target": "raw/scan.png"}]

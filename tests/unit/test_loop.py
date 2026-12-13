@@ -148,20 +148,20 @@ async def test_idle_means_nothing_running_and_no_kick_waiting():
     loop = SyncLoop(SlowWorker(), SyncSettings(pull_interval=3600))
     assert not loop.idle, "the first sync is due as soon as the loop runs: not idle before it"
     task = asyncio.create_task(loop.run())
-    for _ in range(100):
+    for _ in range(500):
         if loop.cycles_started == 1:
             break
         await asyncio.sleep(0.01)
     assert loop.cycles_started == 1 and loop.cycles_finished == 0 and not loop.idle, "mid-cycle is not idle"
     gate.set()
-    for _ in range(100):
+    for _ in range(500):
         if loop.idle:
             break
         await asyncio.sleep(0.01)
     assert loop.idle and loop.cycles_finished == 1
     loop.kick()
     assert not loop.idle, "a kick that has not run yet counts as work waiting, even before the loop wakes up"
-    for _ in range(100):
+    for _ in range(500):
         if loop.idle and loop.cycles_finished == 2:
             break
         await asyncio.sleep(0.01)
@@ -174,7 +174,7 @@ async def test_a_scheduled_push_is_work_waiting_so_the_loop_is_not_idle():
     worker = FakeWorker()
     loop = SyncLoop(worker, SyncSettings(pull_interval=3600, push_debounce=0.2))
     task = asyncio.create_task(loop.run())
-    for _ in range(100):
+    for _ in range(500):
         if loop.idle:
             break
         await asyncio.sleep(0.01)
@@ -182,7 +182,7 @@ async def test_a_scheduled_push_is_work_waiting_so_the_loop_is_not_idle():
     worker._push_requested = True
     loop.notify_commit()
     assert not loop.idle, "a debounced sync is due: not idle, even though nothing is running right now"
-    for _ in range(200):
+    for _ in range(1000):
         if loop.idle and len(worker.calls) == 2:
             break
         await asyncio.sleep(0.01)

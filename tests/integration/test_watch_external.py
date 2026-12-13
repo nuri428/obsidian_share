@@ -159,8 +159,25 @@ async def test_a_hot_reload_moves_the_watching_to_the_new_runtime(registry, runn
 
 
 # --- the console ---------------------------------------------------------------------------------------------
-def test_the_console_saves_the_setting_and_shows_it(tmp_path):
+@pytest.fixture
+def console_watchers(request):
+    """Console tests that switch watching on start a REAL file watcher thread in the app's registry; nothing
+    else stops it, and a leaked ``watch-main`` thread fails an unrelated test that runs later in the process."""
+    consoles: list[Console] = []
+
+    def release() -> None:
+        for con in consoles:
+            runtime = con.registry.get("main")
+            if runtime is not None:
+                runtime._stop_watcher()
+
+    request.addfinalizer(release)
+    return consoles
+
+
+def test_the_console_saves_the_setting_and_shows_it(tmp_path, console_watchers):
     con = Console(tmp_path)
+    console_watchers.append(con)
     assert con.create("main", path=con.make_vault_dir("main")).status_code == 303
     assert con.rows()[0].watch_external is False
     page = con.admin.get("/admin/vaults/main").text
@@ -175,8 +192,9 @@ def test_the_console_saves_the_setting_and_shows_it(tmp_path):
     assert any(a.action == "vault.sync_updated" and "watch_external" in (a.detail or {}).get("fields", []) for a in con.audit())
 
 
-def test_operators_may_toggle_it_since_it_cannot_widen_what_is_published_or_touch_git(tmp_path):
+def test_operators_may_toggle_it_since_it_cannot_widen_what_is_published_or_touch_git(tmp_path, console_watchers):
     con = Console(tmp_path)
+    console_watchers.append(con)
     con.create("main", path=con.make_vault_dir("main"))
     ops = con.operator()
     assert con.post(ops, "/admin/vaults/main/sync-settings", {**SYNC, "watch_external": "on"}).status_code == 303

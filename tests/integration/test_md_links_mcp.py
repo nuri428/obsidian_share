@@ -187,3 +187,53 @@ def test_a_pdf_and_a_table_wikilink_follow_the_note(tmp_path):
         assert out["links_updated"] == ["a/t.md"] and "links_not_updated" not in out
         assert "[pdf](../../a/doc.pdf)" in harness.ok(t, "obsidian_read_note", path="b/c/s.md")["content"]
         assert harness.ok(t, "obsidian_read_note", path="a/t.md")["content"].endswith("| [[b/c/s\\|alias]] |\n")
+
+
+def test_links_in_a_loose_list_of_the_moved_note_and_its_pdf_follow_it_and_nothing_is_silently_lost(tmp_path):
+    seed = {"notes/src.md": "1. step one\n\n    see [the spec](doc.pdf)\n", "notes/doc.pdf": "pdf"}
+    with moved(tmp_path, seed, "notes/src.md", "arch/src.md") as (harness, t, out):
+        assert "links_not_updated" not in out, out
+        assert "](../notes/doc.pdf)" in harness.ok(t, "obsidian_read_note", path="arch/src.md")["content"]
+
+
+def test_a_wikilink_to_the_moved_note_inside_the_note_itself_follows_the_new_name(tmp_path):
+    seed = {"notes/src.md": "see [[src#Sec]]\n\n# Sec\n"}
+    with moved(tmp_path, seed, "notes/src.md", "notes/dst.md") as (harness, t, out):
+        assert "links_not_updated" not in out
+        assert harness.ok(t, "obsidian_read_note", path="notes/dst.md")["content"].startswith("see [[dst#Sec]]")
+
+
+def test_a_wikilink_whose_name_the_moved_note_now_shares_is_reported(tmp_path):
+    seed = {"deep/a/Target.md": "# Target\n", "l.md": "[[Target]]\n", "notes/src.md": "# S\n"}
+    with moved(tmp_path, seed, "notes/src.md", "Target.md") as (_harness, _t, out):
+        assert out["links_not_updated"] == ["l.md"], "[[Target]] meant deep/a/Target.md; it may now find the moved note"
+
+
+def test_a_destination_that_differs_only_in_case_from_an_existing_note_is_refused(tmp_path):
+    seed = {"notes/other.md": "# O\n", "notes/src.md": "# S\n"}
+    harness = Harness(tmp_path, seed=seed)
+    with harness.client:
+        t = harness.token()
+        message = harness.fail(t, "obsidian_move_note", src="notes/src.md", dst="notes/Other.md", confirm_public=True)
+        assert "already exists: notes/other.md" in message, "decided from the index, naming the note that is in the way (not left to the file system)"
+
+
+def test_a_pipe_in_a_folder_name_is_refused_because_it_would_split_a_table_cell(tmp_path):
+    harness = Harness(tmp_path, seed={"notes/src.md": "# S\n"})
+    with harness.client:
+        assert "|" in harness.fail(harness.token(), "obsidian_move_note", src="notes/src.md", dst="ar|ch/src.md", confirm_public=True)
+
+
+def test_without_update_links_nothing_is_reported_about_other_notes(tmp_path):
+    seed = {"note.md": "# Root note\n", "s.md": "# S\n", "x/l.md": "[a](note.md)\n"}
+    harness = Harness(tmp_path, seed=seed)
+    with harness.client:
+        t = harness.token()
+        out = harness.ok(t, "obsidian_move_note", src="s.md", dst="x/note.md", update_links=False, confirm_public=True)
+        assert "links_not_updated" not in out and "warning" not in out
+
+
+def test_a_link_spelled_in_another_case_is_still_found_to_be_shadowed_by_the_moved_note(tmp_path):
+    seed = {"Note.md": "# Root note\n", "s.md": "# S\n", "x/l.md": "[a](Note.md)\n"}
+    with moved(tmp_path, seed, "s.md", "x/NOTE.md") as (_harness, _t, out):
+        assert out["links_not_updated"] == ["x/l.md"], "x/Note.md did not exist, the root Note.md was meant; x/NOTE.md now matches"

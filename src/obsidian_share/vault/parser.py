@@ -328,6 +328,16 @@ def _read_markdown(body: str) -> MarkdownRead | None:
     return None
 
 
+def markdown_hrefs(text: str) -> list[tuple[str, bool]] | None:
+    """Every link and image destination (``(href, is_image)``) in document order, read exactly as the renderer
+    reads the note (front matter and comments removed first); None when the note is too big for the parser.
+    ``move_note`` uses it to PROVE that an edit changed a link and nothing else."""
+    _frontmatter, raw_body, _readable = _load_frontmatter(text.removeprefix("\ufeff"))
+    body, _removed = _strip_comments(raw_body)
+    read = _read_markdown(body)
+    return None if read is None else [(link.href, link.image) for link in read.links]
+
+
 def _fallback_links(body: str) -> list[RawLink]:
     return [
         RawLink(m.group(3), re.sub(r"\s+", " ", m.group(2)).strip(), image=m.group(1) == "!")

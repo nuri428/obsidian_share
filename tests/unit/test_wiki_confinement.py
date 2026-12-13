@@ -504,3 +504,12 @@ def test_the_alt_of_an_unserved_image_keeps_its_escaped_characters_and_matches_t
 def test_a_labelled_display_math_block_is_searchable_text(tmp_path):
     snap = _wiki(tmp_path, "# Page\n$$\nlabelledmathword\n$$ (eq1)\n")
     assert [h["path"] for h in snap.search("labelledmathword", public_only=True)] == ["wiki/page.md"]
+
+
+def test_a_trailing_backslash_in_a_wikilink_is_only_an_escaped_pipe_when_there_is_an_alias():
+    from obsidian_share.vault.parser import parse_note
+
+    (plain,) = parse_note("[[a\\]]").links
+    assert plain.target == "a\\", "no alias: the backslash belongs to the name"
+    (aliased,) = parse_note("[[a\\|b]]").links
+    assert (aliased.target, aliased.alias) == ("a", "b")

@@ -128,6 +128,8 @@ class NoteService:
         stem = PurePosixPath(rel).stem
         if any(ch in stem for ch in "|#^[]"):
             raise McpError("Note names may not contain | # ^ [ or ] (they break [[wikilinks]]). Choose a simpler file name.")
+        if "|" in rel:
+            raise McpError("Paths may not contain | (it splits a table cell that links to the note). Choose a simpler folder name.")
 
     @staticmethod
     def _record(runtime: VaultRuntime, rel: str) -> NoteRecord:
@@ -499,8 +501,9 @@ class NoteService:
         self._writable_name(dst_rel)
         snap = runtime.index.snapshot()
         self._record(runtime, src_rel)
-        if snap.get(dst_rel) is not None:
-            raise McpError(f"Destination already exists: {dst_rel}. Choose another path or delete it first.")
+        clash = snap.canonical_note(dst_rel) or snap.canonical_asset(dst_rel)  # also a path that differs only in case
+        if snap.get(dst_rel) is not None or (clash is not None and clash != src_rel):
+            raise McpError(f"Destination already exists: {clash or dst_rel}. Choose another path or delete it first.")
         candidates = [p for p in snap.backlinks(src_rel, public_only=False) if p != src_rel] if update_links else []
         dst_noext = dst_rel[:-3]
         stems = Counter(PurePosixPath(p).stem for p in snap.paths() if p != src_rel)
@@ -557,16 +560,25 @@ class NoteService:
             return fixed != rec.text, links_changed_meaning(relative_links(rec.parsed), after, old=linker, new=linker)
 
         def shadowed() -> list[str]:
-            """Notes that do not link to the moved note but have a link which, from their own folder, will now
-            find it instead of the file it meant (``note.md`` at the root, the moved note lands next to its linker)."""
+            """Notes that do not link to the moved note but have a link that may now find it instead of the file it
+            meant: a path link that, from its own folder, resolves to the moved note (``note.md`` at the root, the moved
+            note lands next to its linker), or a ``[[wikilink]]`` by a name that the moved note now shares with another."""
+            if not update_links:
+                return []
             wanted = PurePosixPath(dst_rel).name.casefold()
+            stem = PurePosixPath(dst_rel).stem.casefold()
+            ambiguous = any(PurePosixPath(p).stem.casefold() == stem for p in snap.paths() if p != src_rel)
             found: list[str] = []
             for path in snap.paths():
                 if path == src_rel or path in linked_here:
                     continue
                 rec = snap.get(path)
-                links = relative_links(rec.parsed) if rec is not None else []
-                if any(PurePosixPath(link.target).name.casefold() == wanted for link in links) and links_changed_meaning(links, links, old=path, new=path):
+                if rec is None:
+                    continue
+                links = relative_links(rec.parsed)
+                if any(PurePosixPath(link.target).name.casefold() == wanted for link in links) and links_changed_meaning(links, links, old=path, new=path) or ambiguous and any(
+                    not link.relative and PurePosixPath(link.target.removesuffix(".md")).name.casefold() == stem for link in rec.parsed.links
+                ):
                     found.append(path)
             return found
 
@@ -574,7 +586,7 @@ class NoteService:
             rec = snap.get(src_rel)
             if rec is None:
                 return False
-            moved_text = rewrite_markdown_links(rec.text, old_path=src_rel, new_path=dst_rel, moved={src_rel: dst_rel}, exists=exists)
+            moved_text = fix_links(rec.text, old=src_rel, new=dst_rel)
             return links_changed_meaning(relative_links(rec.parsed), relative_links(parse_note(moved_text)), old=src_rel, new=dst_rel)
 
         linked_here = set(candidates)
@@ -616,7 +628,7 @@ class NoteService:
 
             journal.add(undo_rename)
             # the moved note's own relative links must keep pointing at the same files from its new folder
-            own = rewrite_markdown_links(src_text, old_path=src_rel, new_path=dst_rel, moved={src_rel: dst_rel}, exists=exists)
+            own = fix_links(src_text, old=src_rel, new=dst_rel)
             if own != src_text:
                 self._remember(journal, runtime, dst_rel, src_read.data)
                 atomic_write(runtime.root, dst_rel, encode_like(src_read.data, own))
@@ -635,8 +647,8 @@ class NoteService:
         if unfixed:
             out["links_not_updated"] = sorted(unfixed)
             warnings.append(
-                "These notes link here in a form that could not be rewritten automatically; open them and update the "
-                f"link by hand: {', '.join(sorted(unfixed))}."
+                "These notes have links that could not be rewritten automatically, or that may now point at the moved "
+                f"note instead of what they meant; open them and check by hand: {', '.join(sorted(unfixed))}."
             )
         if dirty:
             out["links_skipped_uncommitted"] = sorted(dirty)
