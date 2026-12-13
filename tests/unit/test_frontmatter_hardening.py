@@ -128,3 +128,22 @@ def test_a_veto_after_leading_blank_lines_still_vetoes(lead, rules):
     note = parse_note(f"{lead}---\npublish: false\n---\nbody")
     assert note.frontmatter == {"publish": False}
     assert not evaluate("n.md", note, rules).public
+
+
+# --- a private marker inside a comment is still a veto (comments are stripped from the PAGE, not from the rules) ---
+@pytest.mark.parametrize("marker", ["%% #private %%", "<!-- #private -->", "%% #draft %%", "text %%\n#private\n%% text"])
+@pytest.mark.parametrize("rules", [OPT_OUT, INCLUDE_ALL], ids=["opt_out", "include-all"])
+def test_a_private_tag_hidden_in_a_comment_still_keeps_the_note_private(marker, rules):
+    note = parse_note(f"# Title\nbody {marker}\n")
+    assert "private" not in note.body and "draft" not in note.body, "the comment itself never reaches the page"
+    assert not evaluate("n.md", note, rules).public
+
+
+def test_a_public_tag_hidden_in_a_comment_does_not_publish_the_note():
+    """The asymmetry is deliberate: commenting out `#public` is how an author UNPUBLISHES."""
+    note = parse_note("# Title\nbody %% #public %% and <!-- #publish -->\n")
+    assert not evaluate("n.md", note, PublishRules()).public
+
+
+def test_a_visible_public_tag_still_publishes():
+    assert evaluate("n.md", parse_note("# Title\n#public\n"), PublishRules()).public

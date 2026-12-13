@@ -59,6 +59,9 @@ class ParsedNote:
     # too large, not a mapping, aliases). Visibility then FAILS CLOSED: the unreadable block may be
     # exactly where ``publish: false`` or ``tags: [private]`` was written.
     bad_frontmatter: bool = False
+    # Tags that appear ONLY inside comments. They never reach the page, but a private marker an author
+    # left in a comment must still veto publication (visibility counts these for private tags only).
+    comment_tags: frozenset[str] = frozenset()
 
     def title(self, fallback: str) -> str:
         fm_title = self.frontmatter.get("title")
@@ -209,11 +212,16 @@ def parse_note(text: str) -> ParsedNote:
     fm, raw_body, ok = _load_frontmatter(text)
     body = _strip_comments(raw_body)
     scannable = _strip_code(body)
+    tags = _extract_tags(scannable, fm)
+    comment_only = (
+        _extract_tags(_strip_code(raw_body), {}) - tags if body != raw_body else frozenset()
+    )
     return ParsedNote(
         frontmatter=fm,
         body=body,
         bad_frontmatter=not ok,
+        comment_tags=frozenset(comment_only),
         links=_extract_links(scannable),
-        tags=_extract_tags(scannable, fm),
+        tags=tags,
         aliases=tuple(_as_list(fm.get("aliases")) + _as_list(fm.get("alias"))),
     )

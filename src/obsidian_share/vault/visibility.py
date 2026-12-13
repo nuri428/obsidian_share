@@ -149,7 +149,7 @@ def evaluate(path: str, note: ParsedNote, rules: PublishRules) -> Visibility:
     flags = _frontmatter_flags(note, rules.frontmatter_keys)
     if False in flags:
         return Visibility(False, "frontmatter publish: false")
-    if tag := _matching_tag(note.tags, rules.private_tags):
+    if tag := _matching_tag(note.tags | note.comment_tags, rules.private_tags):
         return Visibility(False, f"private tag #{tag}")
     if pattern := _any_glob(rules.exclude_globs, path):
         return Visibility(False, f"excluded by glob {pattern}")
