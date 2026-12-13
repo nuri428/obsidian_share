@@ -53,7 +53,8 @@ class WikiLink:
 
 @dataclass(frozen=True)
 class ParsedNote:
-    frontmatter: dict[str, Any]
+    # YAML keys are not always strings (``1:``, ``true:``, ``~:``): callers must not assume they are
+    frontmatter: dict[Any, Any]
     body: str
     links: tuple[WikiLink, ...] = ()
     tags: frozenset[str] = frozenset()
@@ -173,7 +174,7 @@ def _too_nested(raw: str) -> bool:
     return False
 
 
-def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
+def _load_frontmatter(text: str) -> tuple[dict[Any, Any], str, bool]:
     """(metadata, body, ok). ``ok`` is False when a frontmatter block is present but unusable."""
     # Blank lines before the opening fence are tolerated (the previous parser did, and refusing them
     # would silently drop a ``publish: false`` written under a stray empty line).

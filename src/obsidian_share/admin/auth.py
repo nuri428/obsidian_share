@@ -19,6 +19,7 @@ from obsidian_share.core import security
 from obsidian_share.core.config import AppSettings
 from obsidian_share.core.crypto import derive_fernet_key
 from obsidian_share.db.models import AuthSession, LoginThrottle, User, UTCDateTime, new_id, utcnow
+from obsidian_share.db.session import rows_affected
 
 IDLE_TIMEOUT = timedelta(hours=2)
 ABSOLUTE_TIMEOUT = timedelta(hours=12)
@@ -124,7 +125,7 @@ class AuthService:
             ).where(~exists(select(User.id))),
         )
         with self._factory() as session:
-            created = session.execute(statement).rowcount
+            created = rows_affected(session.execute(statement))
             session.commit()
             if not created:
                 return None
@@ -263,7 +264,7 @@ class AuthService:
                 (AuthSession.expires_at <= now) | (AuthSession.last_seen_at < now - IDLE_TIMEOUT)
             ))
             session.commit()
-            return result.rowcount
+            return rows_affected(result)
 
     # ---- password ---------------------------------------------------------------------------------
     def change_password(self, user_id: str, current: str, new: str, *, keep_session: str | None = None) -> None:

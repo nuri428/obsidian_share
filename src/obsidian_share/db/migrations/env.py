@@ -12,8 +12,10 @@ target_metadata = Base.metadata
 
 
 def run_migrations_online() -> None:
-    url = config.get_main_option("sqlalchemy.url").replace("%%", "%")
-    engine = create_engine(url)
+    configured = config.get_main_option("sqlalchemy.url")
+    if configured is None:
+        raise RuntimeError("alembic: sqlalchemy.url is not configured")
+    engine = create_engine(configured.replace("%%", "%"))
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata, render_as_batch=True)
         with context.begin_transaction():

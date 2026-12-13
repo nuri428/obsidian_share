@@ -58,7 +58,8 @@ class VaultView:
 
 
 class SiteProvider(Protocol):
-    multi_vault: bool
+    @property
+    def multi_vault(self) -> bool: ...
 
     def site(self) -> SiteSettings: ...
 

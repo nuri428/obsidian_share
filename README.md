@@ -141,5 +141,7 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 uv sync
 uv run pytest --cov          # 단위 + 통합(실제 git, 실제 HTTP, 실제 MCP 호출)
 uv run ruff check src tests
+uv run pyright               # 타입 검사 (standard 모드, 설정은 pyproject.toml의 [tool.pyright]). pytest도 같은 검사를 돌립니다
 ```
+타입 검사가 잡는 대표적인 실수는 `float`로 선언된 시각을 `datetime`처럼 쓰는 것입니다(MCP `vault_status`가 실제로 그랬습니다). 외부 라이브러리의 스텁이 부정확한 곳(예: SQLAlchemy `Result.rowcount`, markdown-it의 `renderer.rules`)은 코드에 이유와 함께 한 곳으로 모아 처리했습니다. 신뢰할 수 없는 입력의 경계에서 하는 방어적 검사(`isinstance`, `None` 비교)는 일부러 남겼습니다.
 `evals/`에는 MCP용 평가 세트(픽스처 볼트 + 질문 10개)가 있고, 정답은 테스트가 읽기 툴만으로 다시 계산해 검증합니다.

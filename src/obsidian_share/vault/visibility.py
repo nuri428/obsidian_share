@@ -114,7 +114,7 @@ def _any_glob(patterns: tuple[str, ...], path: str) -> str | None:
     return next((p for p in patterns if glob_match(p, path)), None)
 
 
-def _flag(value: Any) -> bool | None:
+def _flag(value: Any) -> bool:
     """True only for an explicit "yes". Anything that is present but not recognisably true (a list, a
     typo, ``0``) counts as False: a value we cannot interpret must never publish a note."""
     if isinstance(value, bool):

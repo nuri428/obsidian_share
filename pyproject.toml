@@ -35,6 +35,7 @@ dev = [
     "httpx>=0.27",
     "ruff>=0.7",
     "pytest-xdist>=3.9.0",
+    "pyright>=1.1.414",
 ]
 
 [build-system]
@@ -57,3 +58,14 @@ target-version = "py312"
 [tool.ruff.lint.flake8-bugbear]
 # FastAPI declares dependencies as parameter defaults; these calls are idiomatic, not mutable defaults.
 extend-immutable-calls = ["fastapi.Depends", "fastapi.Form", "fastapi.Query"]
+
+[tool.pyright]
+include = ["src"]
+exclude = ["**/__pycache__"]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "standard"
+# a suppression that no longer suppresses anything hides the next real error: keep them honest
+reportUnnecessaryTypeIgnoreComment = "error"
+# `uv run pytest tests/unit/test_typing.py` runs this; run `uv run pyright` for the same report in a terminal.

@@ -192,7 +192,8 @@ class SiteSettingsRow(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
-    __table_args__: ClassVar[dict[str, Any]] = {"sqlite_autoincrement": True}  # ids are never reused
+    # ids are never reused; the annotation is SQLAlchemy's documented declarative form (pyright flags the override)
+    __table_args__: ClassVar[dict[str, Any]] = {"sqlite_autoincrement": True}  # pyright: ignore[reportIncompatibleVariableOverride]
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, index=True)

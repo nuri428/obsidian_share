@@ -18,6 +18,7 @@ from obsidian_share.admin.forms import CreateInput, FormError
 from obsidian_share.admin.state import AdminState
 from obsidian_share.db.mapping import row_to_config, rules_of, sync_of, write_rules, write_sync
 from obsidian_share.db.models import Vault
+from obsidian_share.db.session import rows_affected
 from obsidian_share.sync.settings import SyncSettings
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.registry import VaultRegistry
@@ -166,7 +167,7 @@ class VaultAdmin:
             with self._state.sessions() as session:
                 result = session.execute(update(Vault).where(Vault.slug == slug).values(enabled=enabled))
                 session.commit()
-                return bool(result.rowcount)
+                return bool(rows_affected(result))
 
         if not await asyncio.to_thread(write):
             raise KeyError(slug)
@@ -195,7 +196,7 @@ class VaultAdmin:
             with self._state.sessions() as session:
                 result = session.execute(delete(Vault).where(Vault.slug == slug))
                 session.commit()
-                return bool(result.rowcount)
+                return bool(rows_affected(result))
 
         # row first, runtime second: a concurrent source change that re-checks the row then sees it gone
         removed = await asyncio.to_thread(drop)

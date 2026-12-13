@@ -12,7 +12,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import nh3
@@ -146,7 +146,8 @@ def _embed_html(target: str, env: dict[str, Any]) -> str:
     placeholder = f'<p class="embed-missing">{html.escape(target)}</p>'
     budget: _Budget = env["budget"]
     if (
-        not _visible(ctx, path)
+        path is None
+        or not _visible(ctx, path)
         or env["depth"] >= ctx.max_embed_depth
         or path in env["seen"]
         or budget.remaining <= 0
@@ -302,7 +303,8 @@ def _build_parser() -> MarkdownIt:
     md.inline.ruler.before("link", "wikilink", _wikilink_rule)
     md.block.ruler.before("paragraph", "note_embed", _note_embed_rule, {"alt": ["paragraph"]})
 
-    default_fence = md.renderer.rules["fence"]
+    rules = cast("Any", md.renderer).rules  # markdown-it's stubs do not declare the renderer's rule table
+    default_fence = rules["fence"]
 
     def fence(tokens: list[Token], idx: int, options: Any, env: Any) -> str:
         info = tokens[idx].info.strip().split(" ")[0]
@@ -312,7 +314,7 @@ def _build_parser() -> MarkdownIt:
             return f'<pre><code class="language-{html.escape(info)}">{marked}</code></pre>\n'
         return default_fence(tokens, idx, options, env)
 
-    md.renderer.rules["fence"] = fence
+    rules["fence"] = fence
     return md
 
 

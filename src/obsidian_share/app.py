@@ -94,7 +94,7 @@ def create_app(
     if limits is not None:
 
         @app.middleware("http")
-        async def rate_limit(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+        async def rate_limit(request: Request, call_next) -> Response:
             bucket = _bucket_for(request.url.path)
             if bucket is not None:
                 limiter = limits.search if bucket == "search" else limits.public
@@ -106,7 +106,7 @@ def create_app(
             return await call_next(request)
 
     @app.middleware("http")
-    async def security_headers(request: Request, call_next) -> Response:  # type: ignore[no-untyped-def]
+    async def security_headers(request: Request, call_next) -> Response:
         if (request.url.path == "/admin" or request.url.path.startswith("/admin/")) and request.method not in {"GET", "HEAD", "OPTIONS"}:
             length = request.headers.get("content-length", "")
             if not length.isdigit():

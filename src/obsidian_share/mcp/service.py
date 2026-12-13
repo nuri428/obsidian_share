@@ -484,7 +484,11 @@ class NoteService:
                     plan.append((linker, read.data, encode_like(read.data, updated)))
             dst_abs.parent.mkdir(parents=True, exist_ok=True)
             src_abs.rename(dst_abs)
-            journal.add(lambda: (dst_abs.rename(src_abs)))
+
+            def undo_rename() -> None:
+                dst_abs.rename(src_abs)
+
+            journal.add(undo_rename)
             for linker, before, after in plan:
                 self._remember(journal, runtime, linker, before)
                 atomic_write(runtime.root, linker, after)

@@ -19,6 +19,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from obsidian_share.admin.auth import username_key, validate_username
 from obsidian_share.core import security
 from obsidian_share.db.models import ApiToken, AuthSession, User, utcnow
+from obsidian_share.db.session import rows_affected
 
 ROLES = ("admin", "operator")
 LAST_ADMIN = "마지막 관리자는 강등·비활성화·삭제할 수 없습니다. 먼저 다른 관리자를 만드세요"
@@ -94,7 +95,7 @@ class UserService:
             if user.role == role:
                 return
             guard = literal(True) if role == "admin" else self._may_lose_admin(user_id)
-            if not session.execute(update(User).where(User.id == user_id, guard).values(role=role)).rowcount:
+            if not rows_affected(session.execute(update(User).where(User.id == user_id, guard).values(role=role))):
                 raise self._refuse(session, user_id)
             session.execute(delete(AuthSession).where(AuthSession.user_id == user_id))
             session.commit()
@@ -103,7 +104,7 @@ class UserService:
         self._no_self(user_id, actor_id)
         with self._factory() as session:
             guard = literal(True) if active else self._may_lose_admin(user_id)
-            changed = session.execute(update(User).where(User.id == user_id, guard).values(is_active=active)).rowcount
+            changed = rows_affected(session.execute(update(User).where(User.id == user_id, guard).values(is_active=active)))
             if not changed:
                 raise self._refuse(session, user_id)
             if not active:
@@ -128,6 +129,6 @@ class UserService:
     def delete(self, user_id: str, *, actor_id: str) -> None:
         self._no_self(user_id, actor_id)
         with self._factory() as session:
-            if not session.execute(delete(User).where(User.id == user_id, self._may_lose_admin(user_id))).rowcount:
+            if not rows_affected(session.execute(delete(User).where(User.id == user_id, self._may_lose_admin(user_id)))):
                 raise self._refuse(session, user_id)
             session.commit()  # sessions and tokens go with the row (ON DELETE CASCADE)

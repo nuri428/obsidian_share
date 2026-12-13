@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
@@ -21,7 +22,7 @@ def build_theme_router(state: AdminState, templates: Jinja2Templates) -> APIRout
     router = APIRouter()
     allowed = require_roles("admin", "operator")
 
-    def page(request: Request, session: SessionInfo, *, values: dict[str, object], errors: list[str] | None = None, status: int = 200) -> Response:
+    def page(request: Request, session: SessionInfo, *, values: Mapping[str, object], errors: list[str] | None = None, status: int = 200) -> Response:
         return render(templates, state, request, "admin/theme.html", session=session, status_code=status,
                       v=values, errors=errors or [], presets=THEME_PRESETS, is_admin=session.role == "admin")
 
