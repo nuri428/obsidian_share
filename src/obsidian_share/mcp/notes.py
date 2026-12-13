@@ -200,6 +200,9 @@ def _written_destination(href: str, raw: str) -> str:
     return f"<{written}>" if bracketed else written
 
 
+MAX_VERIFICATION_PARSES = 200  # a note with thousands of candidate edits cannot make one move run away
+
+
 class _Edit(NamedTuple):
     start: int
     end: int
@@ -297,12 +300,25 @@ def rewrite_markdown_links(
                 return None
         return changed or None
 
-    # all at once (one extra parse): fine when every edit is an inline link that changed exactly one link
-    changed = proven(_apply(text, edits))
-    if changed is not None and not any(e.definition for e in edits) and len(changed) == len(edits):
-        return _apply(text, edits)
-    # otherwise one by one: the ones that did not change a link (code, math, ...) are dropped
-    return _apply(text, [edit for edit in edits if proven(_apply(text, [edit])) is not None])
+    budget = MAX_VERIFICATION_PARSES
+
+    def settle(group: list[_Edit]) -> list[_Edit]:
+        """The edits of ``group`` that are proven. A group of inline edits is accepted with ONE extra parse when
+        it changed exactly as many links as it has edits; otherwise it is halved, so a handful of bad edits
+        (code that looks like a link, a reference definition) costs about 2 log(n) parses, not n."""
+        nonlocal budget
+        if not group or budget <= 0:
+            return []  # out of budget: left unedited, and move_note reports whatever it could not fix
+        budget -= 1
+        changed = proven(_apply(text, group))
+        if changed is not None and not any(e.definition for e in group) and len(changed) == len(group):
+            return group
+        if len(group) == 1:
+            return group if changed is not None else []
+        middle = len(group) // 2
+        return settle(group[:middle]) + settle(group[middle:])
+
+    return _apply(text, settle(edits))
 
 
 # ---- links ----------------------------------------------------------------------------------------

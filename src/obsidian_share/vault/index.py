@@ -196,19 +196,45 @@ class IndexSnapshot:
         With ``public_only`` a public note wins over a same-named private one, so a private
         note can never shadow (and silently break) links to a public note.
         """
-        tables = self._tables()
+        return self._resolve_in(self._tables(), target, public_only, self._is_public)
+
+    def _resolve_in(self, tables: _Tables, target: str, public_only: bool, is_public: Callable[[str], bool]) -> str | None:
         wanted = unicodedata.normalize("NFC", target.strip()).lstrip("/").lower()
         stem = wanted.removesuffix(".md")
         exact = tables.by_path.get(stem + ".md")
-        if exact and (not public_only or self._is_public(exact)):
+        if exact and (not public_only or is_public(exact)):
             return exact
         for table in (tables.by_stem, tables.by_alias):
             found = table.get(stem)
             if found:
-                picked = self._pick(found, public_only)
-                if not exact or self._is_public(picked):
+                picked = found[0]
+                if public_only:
+                    picked = next((c for c in found if is_public(c)), found[0])
+                if not exact or is_public(picked):
                     return picked
         return exact
+
+    def tables_after_rename(self, src: str, dst: str) -> _Tables:
+        """The name tables as they will be once the note ``src`` has been renamed ``dst`` (``move_note`` uses them
+        to see which wikilinks would start to mean another note)."""
+        by_path: dict[str, str] = {}
+        stems: dict[str, list[str]] = {}
+        aliases: dict[str, list[str]] = {}
+        for path, rec in self.notes.items():
+            moved = dst if path == src else path
+            by_path[moved.lower()] = moved
+            stems.setdefault(PurePosixPath(moved).stem.lower(), []).append(moved)
+            for alias in rec.parsed.aliases:
+                aliases.setdefault(alias.lower(), []).append(moved)
+        return _Tables(
+            by_path=by_path,
+            by_stem={k: tuple(sorted(v, key=_depth_key)) for k, v in stems.items()},
+            by_alias={k: tuple(sorted(v, key=_depth_key)) for k, v in aliases.items()},
+        )
+
+    def resolve_link_after_rename(self, tables: _Tables, target: str, src: str, dst: str) -> str | None:
+        """``resolve_link`` against the tables of ``tables_after_rename``; the renamed note keeps its visibility."""
+        return self._resolve_in(tables, target, False, lambda path: self._is_public(src if path == dst else path))
 
     def resolve_relative(self, source: str, path: str, *, public_only: bool = False) -> str | None:
         """Resolve a standard ``[text](path.md)`` link written in ``source`` (see vault/links.py)."""

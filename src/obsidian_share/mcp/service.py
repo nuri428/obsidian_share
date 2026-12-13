@@ -533,8 +533,18 @@ class NoteService:
         def first(paths_: list[str], present: Callable[[str], str | None]) -> str | None:
             return next((found for p in paths_ if (found := present(p))), None)
 
+        after_tables = snap.tables_after_rename(src_rel, dst_rel)
+
         def relative_links(parsed: Any) -> list[Any]:
-            return [link for link in parsed.links if link.relative]
+            """Every link whose meaning a move can change: path links and [[wikilinks]] (not external ones)."""
+            return list(parsed.links)
+
+        def wikilink_changed(before: Any, after: Any) -> bool:
+            meant = snap.resolve_link(before.target)
+            if meant is None:
+                return False  # it was broken before: not caused by this move
+            wanted = dst_rel if meant == src_rel else meant
+            return snap.resolve_link_after_rename(after_tables, after.target, src_rel, dst_rel) != wanted
 
         def links_changed_meaning(was: list[Any], now: list[Any], *, old: str, new: str) -> bool:
             """Does any standard link of a note that lived at ``old`` (links ``was``) and will live at ``new``
@@ -543,6 +553,10 @@ class NoteService:
             if len(was) != len(now):
                 return True
             for b, a in zip(was, now, strict=True):
+                if not b.relative or not a.relative:
+                    if b.relative != a.relative or wikilink_changed(b, a):
+                        return True
+                    continue
                 meant = first(link_candidates(old, Target(b.target)), exists)
                 if meant is None:
                     continue  # it was broken before: not caused by this move
@@ -567,7 +581,6 @@ class NoteService:
                 return []
             wanted = PurePosixPath(dst_rel).name.casefold()
             stem = PurePosixPath(dst_rel).stem.casefold()
-            ambiguous = any(PurePosixPath(p).stem.casefold() == stem for p in snap.paths() if p != src_rel)
             found: list[str] = []
             for path in snap.paths():
                 if path == src_rel or path in linked_here:
@@ -576,9 +589,12 @@ class NoteService:
                 if rec is None:
                     continue
                 links = relative_links(rec.parsed)
-                if any(PurePosixPath(link.target).name.casefold() == wanted for link in links) and links_changed_meaning(links, links, old=path, new=path) or ambiguous and any(
-                    not link.relative and PurePosixPath(link.target.removesuffix(".md")).name.casefold() == stem for link in rec.parsed.links
-                ):
+                # a cheap name filter first, then the real before/after comparison
+                if any(
+                    PurePosixPath(link.target).name.casefold() == (wanted if link.relative else stem)
+                    or (not link.relative and PurePosixPath(link.target.removesuffix(".md")).name.casefold() == stem)
+                    for link in links
+                ) and links_changed_meaning(links, links, old=path, new=path):
                     found.append(path)
             return found
 
@@ -611,7 +627,9 @@ class NoteService:
             dst_abs = resolve_in_vault(runtime.root, dst_rel)
             if dst_abs.exists() or (runtime.root / dst_rel).exists():
                 raise NoteWriteError(f"Destination already exists: {dst_rel}.")
-            self._guard_publication(runtime, dst_rel, src_text, original=src_read.data, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
+            # the bytes that will really be written: the guard must judge THEM (a rewritten link can change what hides a note)
+            own = fix_links(src_text, old=src_rel, new=dst_rel)
+            self._guard_publication(runtime, dst_rel, own, original=src_read.data, old_rel=src_rel, old_text=src_text, confirm=confirm_public)
             plan: list[tuple[str, bytes, bytes]] = []  # decide every rewrite BEFORE touching the disk
             if runtime.repo is not None and (late := runtime.repo.changed_among([src_rel, *linkers])):
                 raise NoteWriteError(f"Uncommitted changes appeared in {', '.join(sorted(late))}; commit or discard them first, then retry.")
@@ -619,6 +637,7 @@ class NoteService:
                 read, text = read_for_edit(runtime.root, linker)
                 updated = fix_links(text, old=linker, new=linker)
                 if updated != text:
+                    self._guard_publication(runtime, linker, updated, original=read.data, old_rel=linker, old_text=text, confirm=confirm_public)
                     plan.append((linker, read.data, encode_like(read.data, updated)))
             dst_abs.parent.mkdir(parents=True, exist_ok=True)
             src_abs.rename(dst_abs)
@@ -628,7 +647,6 @@ class NoteService:
 
             journal.add(undo_rename)
             # the moved note's own relative links must keep pointing at the same files from its new folder
-            own = fix_links(src_text, old=src_rel, new=dst_rel)
             if own != src_text:
                 self._remember(journal, runtime, dst_rel, src_read.data)
                 atomic_write(runtime.root, dst_rel, encode_like(src_read.data, own))

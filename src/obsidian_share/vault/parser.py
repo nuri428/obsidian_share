@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -275,18 +276,7 @@ def _strip_comments(text: str) -> tuple[str, str]:
         return text, ""
     blocks = None if _too_big_for_the_parser(text) else code_block_lines(text)
     if blocks is not None:
-        # fenced and indented code BLOCKS exactly as the renderer finds them (a regex mistakes a line that merely
-        # starts with ``` for a fence and then leaves every later comment on the page); only inline spans by regex
-        lines = text.splitlines(keepends=True)
-        pieces: list[str] = []
-        removed_blocks: list[str] = []
-        cursor = 0
-        for start, end in sorted(blocks):
-            pieces.append(_strip_inline_aware("".join(lines[cursor:start]), removed_blocks))
-            pieces.append("".join(lines[start:end]))
-            cursor = end
-        pieces.append(_strip_inline_aware("".join(lines[cursor:]), removed_blocks))
-        return "".join(pieces), "\n".join(removed_blocks)
+        return _strip_comments_outside_code(text, blocks)
     parts = _COMMENT_SPLIT.split(text)
     removed: list[str] = []
     for index in range(0, len(parts), 2):
@@ -295,13 +285,55 @@ def _strip_comments(text: str) -> tuple[str, str]:
     return "".join(parts), "\n".join(removed)
 
 
-def _strip_inline_aware(prose: str, removed: list[str]) -> str:
-    """Comments removed from ``prose`` (text outside code blocks), leaving inline code spans alone."""
-    parts = _INLINE_CODE_ONLY.split(prose)
-    for index in range(0, len(parts), 2):
-        parts[index], gone = _strip_plain(parts[index])
-        removed.append(gone)
-    return "".join(parts)
+def _strip_comments_outside_code(text: str, blocks: list[tuple[int, int]]) -> tuple[str, str]:
+    """Remove ``%% ... %%`` and ``<!-- ... -->`` comments. Code blocks (as the renderer finds them) and inline
+    code spans cannot OPEN a comment, but a comment opened in prose runs on to its closer wherever that is,
+    also through an indented block: ``%%`` + blank line + four-space text + ``%%`` is one comment."""
+    starts = [0]
+    for line in text.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    spans = sorted([(starts[min(s, len(starts) - 1)], starts[min(e, len(starts) - 1)]) for s, e in blocks] + [m.span() for m in _INLINE_CODE_ONLY.finditer(text)])
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    begins = [m[0] for m in merged]
+
+    def next_opener(opener: str, at: int) -> int:
+        pos = text.find(opener, at)
+        while pos >= 0:
+            index = bisect_right(begins, pos) - 1
+            if index < 0 or pos >= merged[index][1]:
+                return pos
+            pos = text.find(opener, merged[index][1])
+        return -1
+
+    kinds = {"%%": "%%", "<!--": "-->"}
+    ahead = {opener: next_opener(opener, 0) for opener in kinds}
+    kept: list[str] = []
+    removed: list[str] = []
+    cursor = 0
+    while True:
+        live = {o: p for o, p in ahead.items() if p >= 0}
+        if not live:
+            break
+        opener = min(live, key=lambda o: live[o])
+        start = live[opener]
+        end = text.find(kinds[opener], start + len(opener))
+        if end < 0:
+            ahead[opener] = -1  # an opener with no closer ends the scan for that kind
+            continue
+        end += len(kinds[opener])
+        kept.append(text[cursor:start])
+        removed.append(text[start:end])
+        cursor = end
+        for each in kinds:
+            if ahead[each] >= 0 and ahead[each] < cursor:
+                ahead[each] = next_opener(each, cursor)
+    kept.append(text[cursor:])
+    return "".join(kept), "\n".join(removed)
 
 
 # The Markdown parser is the reference for what is a link, but its inline rules are quadratic on adversarial
@@ -442,6 +474,7 @@ def parse_note(text: str) -> ParsedNote:
     # a code sample is not); parts it does not show can only hide a page. Past the parser's limits: the regexes.
     tag_source = read.tag_text if read is not None else _visible_for_tags(scannable)
     hidden_source = read.hidden_text if read is not None else scannable
+    joined_source = read.tag_text_joined if read is not None else ""
     tags = _extract_tags(tag_source, fm)
     comment_only: frozenset[str] = frozenset()
     if "%%" in raw_body or "<!--" in raw_body:
@@ -457,7 +490,9 @@ def parse_note(text: str) -> ParsedNote:
         comment_only = frozenset(everything - tags)
     # tags only in parts of the text the page does not show (link titles, wikilink targets), and every
     # looser reading of the frontmatter tags: private-only signals
-    comment_only = frozenset((comment_only | _extract_tags(hidden_source, {}) | _loose_tags(fm)) - tags)
+    comment_only = frozenset(
+        (comment_only | _extract_tags(hidden_source, {}) | _extract_tags(joined_source, {}) | _loose_tags(fm)) - tags
+    )
     return ParsedNote(
         frontmatter=fm,
         body=body,

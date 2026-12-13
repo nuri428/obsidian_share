@@ -317,3 +317,35 @@ def test_an_edit_that_would_add_or_remove_a_link_is_dropped(monkeypatch):
     monkeypatch.setattr(notes, "_written_destination", lambda href, raw: "x) and [b](y")  # breaks the link syntax
     text = "real [t](src.md)\n"
     assert moved_to_arch(text) == text
+
+
+def test_many_links_and_one_reference_definition_cost_a_few_parses_not_one_per_link(monkeypatch):
+    from obsidian_share.mcp import notes
+
+    calls = {"n": 0}
+    real = notes.markdown_hrefs
+
+    def counting(text):
+        calls["n"] += 1
+        return real(text)
+
+    monkeypatch.setattr(notes, "markdown_hrefs", counting)
+    text = "".join(f"[l{i}](src.md) " for i in range(400)) + "\n\n[r]: src.md\n\nsee [r]\n"
+    out = moved_to_arch(text)
+    assert out == text.replace("src.md", "../arch/dst.md")
+    assert calls["n"] < 40, f"{calls['n']} full parses for 401 edits: bisection, not one per edit"
+
+
+def test_when_the_verification_budget_runs_out_nothing_is_edited_wrongly(monkeypatch):
+    from obsidian_share.mcp import notes
+
+    monkeypatch.setattr(notes, "MAX_VERIFICATION_PARSES", 4)
+    text = "".join(f"[l{i}](src.md)\n\n```\n[c{i}](src.md)\n```\n\n" for i in range(30))
+    out = moved_to_arch(text)
+    for i in range(30):  # every real link is either rewritten or left exactly as it was: never mangled
+        assert f"[l{i}](src.md)" in out or f"[l{i}](../arch/dst.md)" in out, i
+    assert any(f"[l{i}](src.md)" in out for i in range(30)), "an exhausted budget leaves links unedited (move_note then reports them)"
+    monkeypatch.undo()
+    full = moved_to_arch(text)
+    assert all(f"[l{i}](../arch/dst.md)" in full for i in range(30)), "with the normal budget they are all rewritten"
+    assert all(f"[c{i}](src.md)" in out for i in range(30)), "code is never edited, whatever the budget"

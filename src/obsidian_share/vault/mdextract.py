@@ -47,6 +47,8 @@ class MarkdownRead:
     # Where hashtags are looked for: the text the page shows OUTSIDE code (a ``#word`` in code, in a link
     # destination or title, in a wikilink target, in an unreferenced footnote is not a tag of the page)...
     tag_text: str
+    # The same text read as a flowing word ("#pub`x`lic" is "#public"): a reading that may only HIDE a page.
+    tag_text_joined: str
     # ...and the parts the page does NOT show (destinations, titles, wikilink targets), whose hashtags can
     # only ever hide a page, never publish one.
     hidden_text: str
@@ -120,6 +122,7 @@ def read_markdown(body: str) -> MarkdownRead:
     found: list[RawLink] = []
     visible: list[str] = []
     tag_lines: list[str] = []
+    joined_lines: list[str] = []
     hidden: list[str] = []
     h1: str | None = None
     in_h1 = False
@@ -136,6 +139,7 @@ def read_markdown(body: str) -> MarkdownRead:
         open_links: list[tuple[str, list[str]]] = []  # (href, text pieces) of the links being read
         line: list[str] = []
         tag_line: list[str] = []
+        joined_line: list[str] = []
 
         def add(piece: str, _open: list[tuple[str, list[str]]] = open_links, _line: list[str] = line) -> None:
             _line.append(piece)
@@ -161,19 +165,26 @@ def read_markdown(body: str) -> MarkdownRead:
                 add(alt)
             elif kind in ("text", "text_special", "code_inline", "wikilink", "math_inline"):
                 add(child.content)
-                if kind != "code_inline" and kind != "math_inline":
+                if kind in ("code_inline", "math_inline"):
+                    tag_line.append("\x00")  # a boundary: the words either side are not one word
+                else:
                     tag_line.append(child.content)
+                    joined_line.append(child.content)
                 if kind == "wikilink":
                     hidden.append(str((child.meta or {}).get("raw", "")))
             elif kind in ("softbreak", "hardbreak"):
                 add(" ")
                 tag_line.append("\n")
+                joined_line.append("\n")
+            if kind not in ("text", "text_special", "wikilink", "softbreak", "hardbreak", "code_inline", "math_inline"):
+                tag_line.append("\x00")  # emphasis, links, images...: a boundary too
         tag_lines.append("".join(tag_line))
+        joined_lines.append("".join(joined_line))
         text = "".join(line)
         visible.append(text)
         if in_h1:
             h1, in_h1 = text.strip(), False
-    return MarkdownRead(found, "\n".join(visible), h1 or "", "\n".join(tag_lines), "\n".join(hidden))
+    return MarkdownRead(found, "\n".join(visible), h1 or "", "\n".join(tag_lines), "\n".join(joined_lines), "\n".join(hidden))
 
 
 def extract_markdown_links(body: str) -> list[RawLink]:

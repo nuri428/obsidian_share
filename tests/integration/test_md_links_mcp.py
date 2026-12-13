@@ -237,3 +237,37 @@ def test_a_link_spelled_in_another_case_is_still_found_to_be_shadowed_by_the_mov
     seed = {"Note.md": "# Root note\n", "s.md": "# S\n", "x/l.md": "[a](Note.md)\n"}
     with moved(tmp_path, seed, "s.md", "x/NOTE.md") as (_harness, _t, out):
         assert out["links_not_updated"] == ["x/l.md"], "x/Note.md did not exist, the root Note.md was meant; x/NOTE.md now matches"
+
+
+def test_the_publication_guard_judges_the_rewritten_note_not_the_original(tmp_path):
+    """`[[Old #private|x]]` hides the note (a hidden private marker); the move rewrites it to `[[New#private|x]]`,
+    which no longer hides it: the move would publish the note, so it needs confirm_public like any publication."""
+    seed = {"Old.md": "---\npublish: true\n---\nsee [[Old #private|label]]\n"}
+    harness = Harness(tmp_path, seed=seed)
+    with harness.client:
+        t = harness.token()
+        assert harness.ok(t, "obsidian_read_note", path="Old.md")["visibility"]["public"] is False, "premise: the hidden tag keeps it private"
+        refusal = harness.fail(t, "obsidian_move_note", src="Old.md", dst="New.md", confirm_public=False)
+        assert "PUBLISH" in refusal and "confirm_public" in refusal
+        assert harness.ok(t, "obsidian_move_note", src="Old.md", dst="New.md", confirm_public=True)["moved_from"] == "Old.md"
+
+
+def test_a_linker_that_would_become_public_by_the_rewrite_is_refused_too(tmp_path):
+    seed = {"Old.md": "# Old\n", "linker.md": "---\npublish: true\n---\n[[Old #private|x]]\n"}
+    harness = Harness(tmp_path, seed=seed)
+    with harness.client:
+        t = harness.token()
+        assert "PUBLISH" in harness.fail(t, "obsidian_move_note", src="Old.md", dst="New.md", confirm_public=False)
+
+
+def test_a_wikilink_inside_the_moved_note_that_would_find_the_moved_note_itself_is_reported(tmp_path):
+    seed = {"Old.md": "see [[Topic]]\n", "folder/Topic.md": "# Topic\n"}
+    with moved(tmp_path, seed, "Old.md", "Topic.md") as (_harness, _t, out):
+        assert out["links_not_updated"] == ["Topic.md"], "[[Topic]] meant folder/Topic.md; at the root the moved note is the shallower match"
+
+
+def test_a_backlinker_whose_other_wikilink_is_hijacked_by_the_move_is_reported(tmp_path):
+    seed = {"Old.md": "# Old\n", "folder/Topic.md": "# Topic\n", "x.md": "[[Old]] and [[Topic]]\n"}
+    with moved(tmp_path, seed, "Old.md", "Topic.md") as (harness, t, out):
+        assert out["links_updated"] == ["x.md"] and out["links_not_updated"] == ["x.md"]
+        assert "[[Topic]] and [[Topic]]" in harness.ok(t, "obsidian_read_note", path="x.md")["content"]

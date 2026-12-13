@@ -513,3 +513,62 @@ def test_a_trailing_backslash_in_a_wikilink_is_only_an_escaped_pipe_when_there_i
     assert plain.target == "a\\", "no alias: the backslash belongs to the name"
     (aliased,) = parse_note("[[a\\|b]]").links
     assert (aliased.target, aliased.alias) == ("a", "b")
+
+
+# --- found by the Codex review ------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "body,secret",
+    [
+        ("# T\n%%\n\n    SECRET1\n\n%%\nafter\n", "SECRET1"),                    # an indented block INSIDE a comment
+        ("# T\n<!--\n\n    SECRET2\n\n-->\nafter\n", "SECRET2"),
+        ("# T\n%%\n```\nSECRET3\n```\n%%\nafter\n", "SECRET3"),                # a fenced block inside a comment
+        ("# T\n%% one\n\n    code\n\nSECRET4 %%\nafter\n", "SECRET4"),
+    ],
+)
+def test_a_comment_that_runs_through_a_code_block_is_removed_whole(body, secret):
+    from obsidian_share.vault.parser import parse_note
+
+    note = parse_note(body)
+    assert secret not in note.body and secret not in note.public_text and "after" in note.public_text
+
+
+def test_a_comment_marker_inside_code_does_not_open_a_comment():
+    from obsidian_share.vault.parser import parse_note
+
+    for body in ("# T\n```\n%% not a comment\n```\nstays visible\n%% a real one %%\n", "# T\n`%%` stays visible\n%% a real one %%\n", "# T\n    %% indented code\nstays visible\n\n%% a real one %%\n"):
+        note = parse_note(body)
+        assert "stays visible" in note.public_text and "a real one" not in note.public_text, body
+
+
+@pytest.mark.parametrize(
+    "text,public_word",
+    [
+        ("# T\n#pub`x`lic here\n", "public"),         # inline code between the halves
+        ("# T\n#pub$x$lic here\n", "public"),         # inline math
+        ("# T\n#pub*lic* here\n", "public"),          # emphasis
+        ("# T\n#pub[x](a.md)lic here\n", "public"),   # a link
+    ],
+)
+def test_a_tag_is_never_glued_together_across_markup_to_make_a_public_tag(text, public_word):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    note = parse_note(text)
+    assert public_word not in note.tags
+    assert not evaluate("a.md", note, PublishRules(default_policy="opt_in", public_tags=("public",), private_tags=("private",))).public
+
+
+@pytest.mark.parametrize("text", ["# T\n#priv*ate* here\n", "# T\n#priv`x`ate here\n", "# T\n#private`x`more here\n", "# T\n#priv$x$ate here\n"])
+def test_a_private_tag_is_found_whether_or_not_markup_cuts_the_word(text):
+    from obsidian_share.vault.parser import parse_note
+    from obsidian_share.vault.visibility import PublishRules, evaluate
+
+    rules = PublishRules(default_policy="opt_out", public_tags=(), private_tags=("private",))
+    assert not evaluate("a.md", parse_note(text), rules).public, text
+
+
+def test_a_comment_whose_closing_marker_sits_inside_a_code_block_still_hides_what_it_enclosed():
+    from obsidian_share.vault.parser import parse_note
+
+    note = parse_note("# T\n%% hidden SECRET5\n\n```\n%%\n```\nafter\n")
+    assert "SECRET5" not in note.body and "SECRET5" not in note.public_text
