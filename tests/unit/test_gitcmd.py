@@ -146,8 +146,10 @@ def test_credential_precedence_secret_file_then_env_then_db(tmp_path):
     cred = resolve_credential("main", host="github.com", env=only_global, secrets_dir=secrets, db_value="from-db")
     assert (cred.source, cred.token) == ("env", "from-global-env")
 
-    cred = resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value="from-db")
+    cred = resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value="from-db", db_host="GitHub.com")
     assert (cred.source, cred.token) == ("db", "from-db")
+    assert resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value="from-db", db_host="gitlab.com") is None, "typed for another host"
+    assert resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value="from-db") is None, "no recorded host: not used"
     assert resolve_credential("main", host="github.com", env={}, secrets_dir=secrets, db_value=None) is None
 
 

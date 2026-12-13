@@ -43,6 +43,13 @@ def _overlaps(a: Path, b: Path) -> bool:
     return a == b or a in b.parents or b in a.parents
 
 
+def _host_or_none(url: str) -> str | None:
+    try:
+        return host_of(url)
+    except ValueError:
+        return None
+
+
 class VaultRegistry:
     def __init__(
         self,
@@ -141,6 +148,9 @@ class VaultRegistry:
         # The remote recorded NOW is the only one credentials may ever be released to, and any later
         # change of it in .git/config makes preflight refuse to run (hostile_config).
         pinned_remote = config.git_url or source.report.remote_url
+        if config.bind_credential and config.credential_host is None and pinned_remote:
+            # a token typed just now for a vault without an address is for the remote its folder has at this moment
+            config = replace(config, credential_host=_host_or_none(pinned_remote), bind_credential=False)
         repo = GitRepo(
             runner, source.root, branch=config.branch, remote=config.remote,
             expected_remote=pinned_remote, url_validator=self._url_validator, sync_settings=config.sync,

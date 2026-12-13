@@ -88,6 +88,7 @@ class VaultAdmin:
             slug=data.slug, name=data.name, source_type=data.source_type, local_path=data.local_path,
             git_url=data.git_url, branch=data.branch, credential_db_value=data.credential,
             credential_host=_host_of(data.git_url) if data.credential else None,
+            bind_credential=bool(data.credential) and not data.git_url,
             rules=profile.default_rules(wiki_dir=data.wiki_dir, private_tags=data.private_tags),
             kind=data.kind, wiki_dir=data.wiki_dir,
         )
@@ -99,6 +100,9 @@ class VaultAdmin:
         except ValueError:
             raise FormError([_DUPLICATE]) from None
         try:
+            built = self.registry.get(data.slug)  # its config knows the host a token typed without an address was bound to
+            if built is not None:
+                config = replace(config, credential_host=built.config.credential_host)
             await asyncio.to_thread(self._insert, config, data)
         except Exception:
             await self.registry.remove(data.slug)
@@ -183,7 +187,7 @@ class VaultAdmin:
             slug=config.slug, name=config.name, source_type=config.source_type,
             local_path=str(config.local_path) if config.local_path else None, git_url=config.git_url,
             branch=config.branch, remote=config.remote, kind=config.kind, wiki_dir=config.wiki_dir,
-            credential_enc=self._state.box.encrypt(seal(_host_of(config.git_url), data.credential)) if data.credential else None,
+            credential_enc=self._state.box.encrypt(seal(config.credential_host, data.credential)) if data.credential else None,
         )
         write_rules(row, config.rules)
         with self._state.sessions() as session:
@@ -246,6 +250,7 @@ class VaultAdmin:
             local_path=local_path if old.source_type == "local" else old.local_path,
             credential_db_value=new_credential,
             credential_host=_host_of(git_url) if credential else (None if new_credential is None else old.credential_host),
+            bind_credential=bool(credential) and not git_url,
         )
         source_changed = (new.local_path, new.git_url, new.branch, new.credential_db_value) != (
             old.local_path, old.git_url, old.branch, old.credential_db_value
@@ -273,11 +278,13 @@ class VaultAdmin:
                 raise KeyError(slug)
         elif new.name != old.name:
             self.registry.rename(slug, new.name)
-        await asyncio.to_thread(self._write_source, slug, new, credential, clear_credential)
+        runtime_now = self.registry.get(slug)
+        typed_host = _host_of(git_url) or (runtime_now.config.credential_host if runtime_now is not None else None)
+        await asyncio.to_thread(self._write_source, slug, new, credential, clear_credential, typed_host)
         fields = [f for f, a, b in (("name", new.name, old.name), ("branch", new.branch, old.branch), ("git_url", new.git_url, old.git_url), ("local_path", new.local_path, old.local_path)) if a != b]
         self._audit(actor, "vault.source_updated", slug, ip, fields=fields, credential="set" if credential else "cleared" if clear_credential else None)
 
-    def _write_source(self, slug: str, config: VaultConfig, credential: str | None, clear: bool) -> None:
+    def _write_source(self, slug: str, config: VaultConfig, credential: str | None, clear: bool, host: str | None) -> None:
         with self._state.sessions() as session:
             row = session.scalar(select(Vault).where(Vault.slug == slug))
             if row is None:
@@ -287,7 +294,7 @@ class VaultAdmin:
             if clear:
                 row.credential_enc = None
             elif credential:
-                row.credential_enc = self._state.box.encrypt(seal(_host_of(config.git_url), credential))
+                row.credential_enc = self._state.box.encrypt(seal(host, credential))
             session.commit()
 
     # ---- enable / default / delete / sync ------------------------------------------------------------------------

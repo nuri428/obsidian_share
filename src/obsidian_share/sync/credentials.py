@@ -81,8 +81,7 @@ def resolve_credential(
     global_token = environ.get("GIT_PAT", "").strip()
     if global_token and released:
         return Credential("env", global_token)
-    # a token typed for one host is not handed to another (db_host None: it was typed without an address, which
-    # update_source only keeps while the vault's source stays as it is)
-    if db_value and db_value.strip() and (db_host is None or db_host.lower() == (host or "").lower()):
+    # a token typed for one host is not handed to another; one with no recorded host is not handed to anybody
+    if db_value and db_value.strip() and db_host is not None and db_host.lower() == (host or "").lower():
         return Credential("db", db_value.strip())
     return None

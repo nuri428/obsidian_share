@@ -310,7 +310,7 @@ def test_a_stored_token_is_bound_to_the_host_it_was_typed_for_and_released_only_
     assert token_for("https://github.com/x/y.git") == "typed-token"
     assert token_for("https://evil.example/y.git") is None, "whatever put the vault on another host, the token stays behind"
     unbound = replace(config, credential_db_value="typed-token", credential_host=None)
-    assert token_for("https://anywhere.example/y.git", unbound) == "typed-token", "premise: no recorded host means unbound (the source check handles it)"
+    assert token_for("https://anywhere.example/y.git", unbound) is None, "a token with no recorded host goes nowhere (fail closed)"
 
 
 def test_the_token_is_stored_with_its_host_and_dropped_when_the_folder_of_a_local_vault_changes(tmp_path, monkeypatch):
@@ -377,3 +377,48 @@ def test_a_token_stored_before_hosts_were_recorded_is_bound_to_the_address_the_v
     assert config.credential_db_value == "a-legacy-plain-token" and config.credential_host == "old.example"
     assert con.registry.auth_for(config, "https://evil.example/y.git") is None
     assert con.registry.auth_for(config, "https://old.example/x.git").credential.token == "a-legacy-plain-token"
+
+
+def test_a_token_typed_for_a_vault_without_an_address_is_bound_to_the_folders_remote_and_stays_there_after_a_restart(tmp_path):
+    """The gate's case: no address, so the host comes from the folder's own remote at the moment the token is typed.
+    A restart after .git/config was edited must not hand the token to the new remote."""
+    from sqlalchemy import select
+
+    con = Console(tmp_path)
+    runner = make_runner(tmp_path)
+    folder = con.make_vault_dir("main")
+    runner.run(folder, "init", "-q")
+    runner.run(folder, "add", "-A")
+    runner.run(folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init", "--no-verify")
+    runner.run(folder, "remote", "add", "origin", "https://old.example/x.git")
+    assert con.create("main", path=folder, credential="typed-token").status_code == 303
+    assert _stored_of(con) == ("old.example", "typed-token"), "the host of the folder's remote, recorded with the token"
+    assert con.registry.get("main").config.credential_host == "old.example"
+    runner.run(folder, "remote", "set-url", "origin", "https://evil.example/y.git")  # edited while the app was down
+    config, _warnings = VaultAdmin(con.state).config_of(con.rows()[0])  # what a restart loads
+    assert config.credential_host == "old.example" and config.credential_db_value == "typed-token"
+    assert con.registry.auth_for(config, "https://evil.example/y.git") is None, "the new remote does not get it"
+    assert con.registry.auth_for(config, "https://old.example/x.git").credential.token == "typed-token"
+    with con.state.sessions() as session:  # an older row (no host, no address): used by nobody
+        row = session.scalar(select(Vault).where(Vault.slug == "main"))
+        row.credential_enc = con.state.box.encrypt("a-legacy-plain-token")
+        session.commit()
+    legacy, _ = VaultAdmin(con.state).config_of(con.rows()[0])
+    assert legacy.credential_host is None and con.registry.auth_for(legacy, "https://old.example/x.git") is None
+
+
+def test_a_token_typed_later_for_a_vault_without_an_address_is_bound_to_the_folders_remote_too(tmp_path, monkeypatch):
+    con = Console(tmp_path)
+    runner = make_runner(tmp_path)
+    folder = con.make_vault_dir("main")
+    runner.run(folder, "init", "-q")
+    runner.run(folder, "add", "-A")
+    runner.run(folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init", "--no-verify")
+    runner.run(folder, "remote", "add", "origin", "https://old.example/x.git")
+    assert con.create("main", path=folder).status_code == 303
+    assert _stored_of(con) is None
+    admin = VaultAdmin(con.state)
+    monkeypatch.setattr(con.registry, "test_connection", lambda config, url, branch=None: (True, "ok"))
+    asyncio.run(admin.update_source("main", name="Main", branch="main", git_url=None, local_path=Path(con.rows()[0].local_path), credential="typed-later", clear_credential=False, actor="t", ip="127.0.0.1"))
+    assert _stored_of(con) == ("old.example", "typed-later")
+    assert con.registry.get("main").config.credential_host == "old.example"

@@ -9,7 +9,7 @@ First release. MIT License. An unofficial project: not affiliated with Obsidian,
 - Admin console (Korean): vaults (existing clone or clone from an `https://` URL), publish rules with a live preview, sync settings, themes, users (admin / operator), MCP tokens, audit log.
 - Two vault kinds: **Obsidian** (opt-in per note) and **LLM wiki** (only the wiki folder is public; private tags configurable; optional starter template).
 - A note is public only when a rule says so, and **private always wins**; private and missing pages are indistinguishable to visitors.
-- Git tokens from a secret file or `GIT_PAT_<SLUG>`/`GIT_PAT` are sent only to hosts listed in `GIT_PAT_ALLOWED_HOSTS` (fail closed); a token typed in the console is stored together with its host and is released only to that host (and dropped when the host or a local vault's folder changes).
+- Git tokens from a secret file or `GIT_PAT_<SLUG>`/`GIT_PAT` are sent only to hosts listed in `GIT_PAT_ALLOWED_HOSTS` (fail closed); a token typed in the console is stored together with its host (the folder's remote for a vault without an address) and is released only to that host; a token with no recorded host is not used, and it is dropped when the host or a local vault's folder changes.
 
 **MCP** (streamable HTTP, per-token scopes and vault ranges)
 - Read, search, create, update (`expected_sha`), append, move (links are rewritten and each edit is proven with the renderer's own parser), delete, set visibility, recent changes, note history and lint.
