@@ -23,9 +23,11 @@ _URL = re.compile(r"(?<!\w)\w+://\S+")
 # One non-backtracking pattern per line; closing #s and spaces are trimmed in Python (heading_title).
 # The earlier ``(.+?)[ \t]*#*[ \t]*$`` was polynomial: one 20 KB line froze the whole process.
 _H1 = re.compile(r"^#[ \t]+([^\r\n]+)", re.MULTILINE)
-MAX_FRONTMATTER_BYTES = 64 * 1024  # a note's metadata block; the note itself may be 2 MB
+MAX_FRONTMATTER_BYTES = 16 * 1024  # a note's metadata block (real ones are a few hundred bytes); the note may be 2 MB
+MAX_YAML_DEPTH = 64  # nesting of [ and { : the pure-Python YAML loader is quadratic in depth
 _FRONTMATTER_OPENER = re.compile(r"\A---[ \t]*\r?\n")
 _FRONTMATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.DOTALL | re.MULTILINE)
+_JSON_CLOSER = re.compile(r"^\}[ \t]*$", re.MULTILINE)
 _FENCE_LIKE = re.compile(r"-{3,}\s*\Z")  # any line of 3+ dashes: the old parser treated all of them as fences
 _SCALARS = (str, int, float, date, datetime)
 MAX_TAG_LENGTH = 100  # a nested tag a/b/c/... is expanded into every prefix: unbounded length is quadratic
@@ -159,11 +161,25 @@ def _safe_resolvers() -> dict[str, list[tuple[str, re.Pattern[str]]]]:
 _FrontmatterLoader.yaml_implicit_resolvers = _safe_resolvers()
 
 
+def _too_nested(raw: str) -> bool:
+    depth = 0
+    for char in raw:
+        if char in "[{":
+            depth += 1
+            if depth > MAX_YAML_DEPTH:
+                return True
+        elif char in "]}" and depth:
+            depth -= 1
+    return False
+
+
 def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
     """(metadata, body, ok). ``ok`` is False when a frontmatter block is present but unusable."""
     # Blank lines before the opening fence are tolerated (the previous parser did, and refusing them
     # would silently drop a ``publish: false`` written under a stray empty line).
     start = text.lstrip()
+    if start.startswith("{") and start.split("\n", 1)[0].strip() == "{" and _JSON_CLOSER.search(start):
+        return {}, text, False  # JSON front matter: the previous parser read it, we do not: unreadable => private
     if not start.startswith("---"):
         return {}, text, True
     match = _FRONTMATTER.match(start)
@@ -174,11 +190,13 @@ def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
         return {}, text, _FENCE_LIKE.fullmatch(first_line) is None
     body = start[match.end() :]
     raw = match.group(1)
-    if len(raw) > MAX_FRONTMATTER_BYTES:
+    if len(raw) > MAX_FRONTMATTER_BYTES or _too_nested(raw):
         return {}, body, False
+    if any(_FENCE_LIKE.fullmatch(line) for line in raw.splitlines()):
+        return {}, body, False  # the previous parser closed the block at such a line: ambiguous => private
     try:
         data = yaml.load(raw, Loader=_FrontmatterLoader)
-    except (yaml.YAMLError, RecursionError, ValueError):
+    except Exception:  # noqa: BLE001 - PyYAML raises IndexError/KeyError/... on exotic tags: unreadable, not fatal
         return {}, body, False
     if data is None:
         return {}, body, True
@@ -190,10 +208,12 @@ def _load_frontmatter(text: str) -> tuple[dict[str, Any], str, bool]:
 _COMMENT_SPLIT = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]*`)", re.DOTALL)
 
 
-def _remove_delimited(text: str, opener: str, closer: str) -> str:
-    """Drop every ``opener ... closer`` span. Plain ``str.find`` in ONE forward pass: an opener with no
-    closer ends the scan (a regex retries from every later opener: quadratic on ``<!--<!--<!--...``)."""
-    out: list[str] = []
+def _remove_delimited(text: str, opener: str, closer: str) -> tuple[str, str]:
+    """(text without every ``opener ... closer`` span, the removed spans). Plain ``str.find`` in ONE
+    forward pass: an opener with no closer ends the scan (a regex retries from every later opener:
+    quadratic on ``<!--<!--<!--...``)."""
+    kept: list[str] = []
+    removed: list[str] = []
     cursor = 0
     while True:
         start = text.find(opener, cursor)
@@ -202,21 +222,31 @@ def _remove_delimited(text: str, opener: str, closer: str) -> str:
         end = text.find(closer, start + len(opener))
         if end < 0:
             break
-        out.append(text[cursor:start])
+        kept.append(text[cursor:start])
+        removed.append(text[start : end + len(closer)])
         cursor = end + len(closer)
-    out.append(text[cursor:])
-    return "".join(out)
+    kept.append(text[cursor:])
+    return "".join(kept), "\n".join(removed)
 
 
-def _strip_comments(text: str) -> str:
-    """Remove ``%%obsidian%%`` and ``<!-- html -->`` comments (outside code): they are the author's
-    private margin notes and must not reach the page, the search index or snippets."""
+def _strip_plain(text: str) -> tuple[str, str]:
+    without_percent, gone_a = _remove_delimited(text, "%%", "%%")
+    without_html, gone_b = _remove_delimited(without_percent, "<!--", "-->")
+    return without_html, gone_a + "\n" + gone_b
+
+
+def _strip_comments(text: str) -> tuple[str, str]:
+    """Remove ``%%obsidian%%`` and ``<!-- html -->`` comments outside code (what the page shows) and return
+    them too: they are the author's private margin notes and must not reach the page, the search index
+    or snippets, yet a private marker inside one must keep counting."""
     if "%%" not in text and "<!--" not in text:
-        return text
+        return text, ""
     parts = _COMMENT_SPLIT.split(text)
+    removed: list[str] = []
     for index in range(0, len(parts), 2):
-        parts[index] = _remove_delimited(_remove_delimited(parts[index], "%%", "%%"), "<!--", "-->")
-    return "".join(parts)
+        parts[index], gone = _strip_plain(parts[index])
+        removed.append(gone)
+    return "".join(parts), "\n".join(removed)
 
 
 def _extract_links(body: str) -> tuple[WikiLink, ...]:
@@ -245,12 +275,21 @@ def _extract_tags(body: str, fm: dict[str, Any]) -> frozenset[str]:
 
 def parse_note(text: str) -> ParsedNote:
     fm, raw_body, ok = _load_frontmatter(text)
-    body = _strip_comments(raw_body)
+    body, removed_a = _strip_comments(raw_body)
     scannable = _strip_code(body)
     tags = _extract_tags(scannable, fm)
-    comment_only = (
-        _extract_tags(_strip_code(raw_body), {}) - tags if body != raw_body else frozenset()
-    )
+    comment_only: frozenset[str] = frozenset()
+    if "%%" in raw_body or "<!--" in raw_body:
+        # Comments and code fences interleave ambiguously (an unclosed fence, a stray backtick). Read the
+        # note both ways: a PUBLIC signal must be visible in every reading, a PRIVATE one in any reading.
+        naive, removed_b = _strip_plain(raw_body)
+        other = _extract_tags(_strip_code(naive), fm)
+        everything = (
+            tags | other | _extract_tags(_strip_code(raw_body), {})
+            | _extract_tags(removed_a, {}) | _extract_tags(removed_b, {})
+        )
+        tags = tags & other
+        comment_only = frozenset(everything - tags)
     return ParsedNote(
         frontmatter=fm,
         body=body,
