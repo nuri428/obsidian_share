@@ -74,6 +74,7 @@
     <label>가져오기 주기(초) <input name="pull_interval" value="{{ v.pull_interval }}"></label>
     <label>push 지연(초) <input name="push_debounce" value="{{ v.push_debounce }}"></label>
     <label class="check"><input type="checkbox" name="auto_push" {{ 'checked' if v.auto_push }}> 자동 push</label>
+    <label class="check"><input type="checkbox" name="watch_external" {{ 'checked' if v.watch_external }}> 외부 편집 즉시 반영 (호스트의 Obsidian 앱에서 저장한 노트를 다음 가져오기 주기를 기다리지 않고 바로 인덱스에 반영)</label>
     <label>push 최대 시도 <input name="max_push_attempts" value="{{ v.max_push_attempts }}"></label>
     <label>재시도 대기 기준(초) <input name="retry_backoff" value="{{ v.retry_backoff }}"></label>
 {% if session.role != "admin" %}<p class="muted small">아래 두 값(대량 삭제 가드)은 관리자만 바꿀 수 있습니다. 다른 값을 입력하면 저장이 거부됩니다.</p>{% endif %}

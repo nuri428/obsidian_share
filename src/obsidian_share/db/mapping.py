@@ -34,6 +34,7 @@ def sync_of(row: Vault) -> SyncSettings:
         retry_backoff=row.retry_backoff,
         max_delete_ratio=row.max_delete_ratio,
         min_files_for_delete_guard=row.min_files_for_delete_guard,
+        watch_external=row.watch_external,
     )
 
 
@@ -82,3 +83,4 @@ def write_sync(row: Vault, sync: SyncSettings) -> None:
     row.retry_backoff = sync.retry_backoff
     row.max_delete_ratio = sync.max_delete_ratio
     row.min_files_for_delete_guard = sync.min_files_for_delete_guard
+    row.watch_external = sync.watch_external

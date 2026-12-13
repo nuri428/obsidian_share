@@ -69,14 +69,15 @@ def build_vault_router(state: AdminState, templates: Jinja2Templates) -> APIRout
             "public_tags": ", ".join(rules.public_tags), "private_tags": ", ".join(rules.private_tags),
             "include_globs": _lines(rules.include_globs), "exclude_globs": _lines(rules.exclude_globs),
             "pull_interval": f"{sync.pull_interval:g}", "push_debounce": f"{sync.push_debounce:g}",
-            "auto_push": sync.auto_push, "sync_owner": sync.sync_owner, "max_push_attempts": sync.max_push_attempts,
+            "auto_push": sync.auto_push, "watch_external": sync.watch_external, "sync_owner": sync.sync_owner, "max_push_attempts": sync.max_push_attempts,
             "retry_backoff": f"{sync.retry_backoff:g}", "max_delete_ratio": f"{sync.max_delete_ratio:g}",
             "min_files_for_delete_guard": sync.min_files_for_delete_guard,
             "name": row.name, "branch": row.branch, "git_url": row.git_url or "", "local_path": row.local_path or "",
         }
         if form:  # re-display what the admin typed
             values.update({k: v for k, v in form.items() if k != "csrf_token" and k not in {"credential"}})
-            values["auto_push"] = form.get("auto_push") == "on" if "pull_interval" in form else values["auto_push"]
+            for box in ("auto_push", "watch_external"):  # an unchecked box is simply absent from the form
+                values[box] = form.get(box) == "on" if "pull_interval" in form else values[box]
         runtime = registry.get(slug)
         return render(
             templates, state, request, "admin/vault_detail.html", session=session, status_code=status,

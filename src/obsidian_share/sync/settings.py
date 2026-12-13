@@ -22,6 +22,8 @@ class SyncSettings:
     retry_backoff: float = 2.0
     max_delete_ratio: float = 0.5
     min_files_for_delete_guard: int = 10
+    # Follow edits made by an external app (Obsidian) as they happen instead of at the next sync cycle.
+    watch_external: bool = False
 
     def __post_init__(self) -> None:
         if self.pull_interval <= 0:

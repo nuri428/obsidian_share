@@ -177,7 +177,7 @@ def parse_sync(form: Form, *, current: SyncSettings, is_admin: bool) -> SyncSett
     return SyncSettings(
         pull_interval=pull, push_debounce=debounce, auto_push=_checked(form, "auto_push"), sync_owner=owner,
         max_push_attempts=int(attempts), retry_backoff=backoff, max_delete_ratio=ratio,
-        min_files_for_delete_guard=int(guard),
+        min_files_for_delete_guard=int(guard), watch_external=_checked(form, "watch_external"),
     )
 
 

@@ -126,6 +126,9 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 - 쓰기는 즉시 commit하고 push는 잠시 모아서 합니다. pull은 **fast-forward만** 하며 autostash는 쓰지 않습니다(열려 있는 파일을 덮어쓰지 않기 위해).
 - 호스트의 Obsidian Git 플러그인이 같은 폴더를 관리한다면 볼트의 `sync_owner`를 `external`로 두세요. 서버는 pull/push를 하지 않고 따라가기만 합니다.
 - git 2.39 미만이면 경고합니다. 배포 이미지는 2.39를 씁니다.
+- **외부 편집 즉시 반영 (`watch_external`)**: 볼트 설정에서 켜면, 호스트의 Obsidian 앱에서 저장한 변경(새 노트, 수정, 삭제, 폴더 이동, 첨부 파일)을 가져오기 주기(기본 60초)를 기다리지 않고 **약 1초 안에** 웹과 MCP 인덱스에 반영합니다. 공개 노트를 비공개로 바꾼 경우에도 마찬가지입니다. 감시자는 인덱스만 갱신하고 **git 작업(commit, push)은 하지 않습니다.** `.git`, `.obsidian`, 편집기 임시 파일은 무시하며, 감시가 멈춰도 주기적 동기화가 같은 변경을 나중에 반영합니다.
+  - Docker Desktop(macOS/Windows)의 바인드 마운트는 호스트의 파일 변경 이벤트를 전달하지 않는 경우가 있습니다. 그때는 앱 컨테이너에 `WATCHFILES_FORCE_POLLING=true`를 설정하면 폴링으로 감시합니다.
+  - Linux에서 "inotify watch limit reached"가 나오면 호스트의 `fs.inotify.max_user_watches`를 늘리세요. 어느 쪽이든 서버는 계속 동작하고 주기적 동기화로 따라갑니다.
 
 ## 운영
 - **프로세스는 하나**여야 합니다(`workers=1`). 인덱스, 동기화 루프, push 지연이 프로세스 안에 있습니다.

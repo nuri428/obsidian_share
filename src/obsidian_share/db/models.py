@@ -145,6 +145,7 @@ class Vault(Base):
     retry_backoff: Mapped[float] = mapped_column(Float, default=2.0)
     max_delete_ratio: Mapped[float] = mapped_column(Float, default=0.5)
     min_files_for_delete_guard: Mapped[int] = mapped_column(Integer, default=10)
+    watch_external: Mapped[bool] = mapped_column(Boolean, default=False, server_default=expression.false())
 
     default_policy: Mapped[str] = mapped_column(String(8), default="opt_in")
     frontmatter_keys: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["publish"])

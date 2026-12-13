@@ -14,6 +14,7 @@ from pathlib import Path
 from obsidian_share.sync.loop import SyncLoop
 from obsidian_share.sync.repo import GitRepo, Identity
 from obsidian_share.sync.settings import SyncSettings, SyncStatus
+from obsidian_share.sync.watcher import TreeWatcher
 from obsidian_share.sync.worker import SyncWorker
 from obsidian_share.vault.config import VaultConfig
 from obsidian_share.vault.index import VaultIndex
@@ -61,6 +62,7 @@ class VaultRuntime:
         self.warnings = warnings
         self.read_only_reason = read_only_reason
         self.loop: SyncLoop | None = None
+        self.watcher: TreeWatcher | None = None
         self.task: asyncio.Task[None] | None = None
         self.closed = False
         self._executor: Executor | None = None
@@ -126,6 +128,7 @@ class VaultRuntime:
     def reconfigure(self, sync: SyncSettings) -> None:
         """Apply new sync settings without rebuilding the index (hot reload)."""
         self.config = replace(self.config, sync=sync)
+        self._follow_external_edits()
         if self.worker is not None:
             self.worker.settings = sync
         if self.loop is not None:
@@ -138,6 +141,7 @@ class VaultRuntime:
         self.closed = False
         if self.worker is not None:
             self.worker.reopen()
+        self._follow_external_edits()
         if self.worker is None or not self.config.enabled or not self.config.auto_sync:
             return
         if self.task is not None and not self.task.done():
@@ -150,6 +154,7 @@ class VaultRuntime:
         (a stalled git call), wait for it to release the tree before returning, so a replacement
         never runs git on the same working tree concurrently."""
         self.closed = True
+        await asyncio.to_thread(self._stop_watcher)
         if self.worker is not None:
             self.worker.close()
         loop, task = self.loop, self.task
@@ -170,6 +175,21 @@ class VaultRuntime:
             self.loop = None
         if timed_out and self.worker is not None and not await asyncio.to_thread(self.worker.quiesce, STOP_TIMEOUT):
             log.error("vault %s: a git operation is still running after shutdown", self.config.slug)
+
+    def _follow_external_edits(self) -> None:
+        """Make the file watcher match the settings (called on start and whenever they change)."""
+        wanted = self.config.enabled and self.config.sync.watch_external and not self.closed
+        if wanted and self.watcher is None:
+            self.watcher = TreeWatcher(self.root, self.index, label=self.config.slug)
+        if wanted:
+            self.watcher.start()  # type: ignore[union-attr]  # no-op when already running
+        else:
+            self._stop_watcher()
+
+    def _stop_watcher(self) -> None:
+        watcher, self.watcher = self.watcher, None
+        if watcher is not None:
+            watcher.stop()
 
     def status(self) -> RuntimeStatus:
         return RuntimeStatus(
