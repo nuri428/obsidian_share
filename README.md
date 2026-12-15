@@ -68,6 +68,30 @@ TRUSTED_PROXIES=100.64.0.1
 - 세션 쿠키는 `BASE_URL`이 `https://`일 때 Secure라서, 콘솔도 https 주소(`:8443`)로 열어야 로그인됩니다. `http://100.x:8000`은 MCP 용도로만 쓰세요.
 - `/mcp`는 `osk_` 토큰 하나로 보호되니, 인터넷에 열 때는 읽기 전용 토큰이나 범위를 좁힌 토큰을 쓰세요. 클라이언트가 Bearer 헤더 방식을 지원하는지 확인하세요(OAuth만 받는 클라이언트도 있습니다).
 
+## ChatGPT 연결 (OAuth)
+
+ChatGPT의 커스텀 MCP 커넥터는 OAuth만 지원하고 고정 `Authorization: Bearer` 헤더를 보낼 수 없습니다([OpenAI 문서](https://developers.openai.com/plugins/build/auth.md)). `OAUTH_ENABLED=1`을 켜면 서버가 OAuth 2.1 인가 서버가 되어(동적 클라이언트 등록, PKCE `S256`, 리프레시 토큰), ChatGPT가 로그인·승인 절차로 토큰을 받습니다. 기본은 **꺼져 있습니다**(켜지 않으면 OAuth 경로가 아예 없습니다). ChatGPT에 커스텀 MCP 서버를 추가할 수 있는 플랜인지는 OpenAI 도움말([Connectors in ChatGPT](https://help.openai.com/en/articles/12584461-connectors-in-chatgpt))을 확인하세요.
+
+```
+OAUTH_ENABLED=1
+BASE_URL=https://box.your-tailnet.ts.net
+EXTRA_ORIGINS=https://box.your-tailnet.ts.net:8443
+OAUTH_CONSENT_ORIGIN=https://box.your-tailnet.ts.net:8443
+```
+
+```bash
+./run.sh --funnel    # /mcp 와 OAuth 엔드포인트(/.well-known/oauth-*, /authorize, /token, /register, /revoke)를 Funnel로 공개
+```
+
+ChatGPT에서 `chatgpt.com/plugins` → **Add custom MCP server** → Server URL `https://box.your-tailnet.ts.net/mcp`, 인증 **OAuth**(등록 방식은 DCR)를 고릅니다. 연결하면 브라우저에 **승인 화면**이 열립니다.
+
+- **승인 화면은 콘솔과 같은 로그인이 필요합니다.** `OAUTH_CONSENT_ORIGIN`을 tailnet 전용 주소(`:8443`)로 두면 로그인 화면이 인터넷에 열리지 않습니다. 승인하는 브라우저는 tailnet에 연결돼 있어야 합니다.
+- 승인할 때 **권한(읽기/쓰기)과 볼트를 직접 고릅니다.** 쓰기는 관리자만 줄 수 있습니다. 기본은 읽기만 체크되어 있습니다.
+- 발급되는 것은 **일반 MCP 토큰**(`osk_…`, 1시간)과 리프레시 토큰(30일, 사용할 때마다 교체)입니다. **MCP 토큰** 메뉴에 `OAuth · <클라이언트 이름>`으로 보이고, 거기서 폐기하면 갱신도 멈춥니다. 교체된 리프레시 토큰이 다시 쓰이면 그 승인 전체가 폐기됩니다.
+- 클라이언트 등록은 **리디렉션 URI 허용 목록**(ChatGPT의 두 주소, 그리고 `OAUTH_EXTRA_REDIRECT_URIS`)에 있는 것만 받습니다. 아무 주소나 등록되면 승인 화면이 토큰 탈취 통로가 되기 때문입니다.
+- 기존의 고정 Bearer 토큰(Claude Code 등)은 그대로 동작합니다.
+- 진행 중인 승인 요청과 인가 코드는 **프로세스 메모리**에 있습니다(서버는 항상 워커 1개). 연결하는 도중에 서버를 재시작하면 ChatGPT에서 연결을 다시 시도하면 됩니다. 워커를 여러 개로 늘리면 승인이 깨집니다.
+
 ## macOS에서 로그인 시 자동 실행 (launchd)
 
 맥에서 서버를 계속 띄워 두려면 LaunchAgent로 등록합니다. 로그인하면 `run.sh`가 서버를 시작하고, 죽으면 15초 뒤 다시 살립니다. `deploy/launchd/`의 예시 파일을 복사해 경로를 채웁니다.
@@ -101,6 +125,9 @@ launchctl bootout gui/$(id -u)/com.example.obsidian-share        # 끄기 (자�
 | `VAULT_PATH` | | 첫 실행에 `main` 볼트로 자동 등록할 경로 |
 | `TRUSTED_PROXIES` | | 쉼표로 구분한 **IP 또는 CIDR**(호스트 이름은 거절됩니다). 여기에 속한 프록시가 보낸 `X-Forwarded-For`만 믿습니다. uvicorn 자체의 프록시 헤더 처리는 꺼져 있습니다 |
 | `EXTRA_ORIGINS` | | `BASE_URL` 외에 같은 신뢰를 주는 출처(쉼표 구분, `https://host[:port]` 형태, 경로 없음). 공개 주소(Funnel)를 `BASE_URL`로 두고 콘솔은 tailnet 전용 주소로 열 때 씁니다. 쿠키의 Secure 여부는 계속 `BASE_URL`을 따릅니다. 직접 관리하는 주소만 적으세요 |
+| `OAUTH_ENABLED` | | `1`이면 OAuth 2.1 인가 서버를 켭니다(ChatGPT 연결용, 위 "ChatGPT 연결 (OAuth)" 참고). 기본은 꺼짐: 꺼져 있으면 OAuth 경로가 없습니다 |
+| `OAUTH_CONSENT_ORIGIN` | | 승인 화면(콘솔 로그인 필요)을 여는 주소. `BASE_URL` 또는 `EXTRA_ORIGINS` 중 하나여야 합니다. 비우면 `BASE_URL`. Funnel을 쓰면 tailnet 전용 주소(`:8443`)로 두세요 |
+| `OAUTH_EXTRA_REDIRECT_URIS` | | ChatGPT 외에 등록을 허용할 리디렉션 URI(쉼표 구분, 정확히 일치, `https://` 또는 `http://localhost`) |
 | `LOG_LEVEL` | | `DEBUG` / `INFO`(기본) / `WARNING` / `ERROR`. 모든 줄에 시각, 수준, 로거 이름이 붙습니다 |
 | `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | | git에 그대로 전달됩니다(사내 프록시, 사설 인증서) |
 | `GIT_PAT`, `GIT_PAT_ALLOWED_HOSTS` | | 모든 볼트에 쓰는 토큰. 목록에 있는 호스트로만 전달되고, 목록이 없으면 쓰지 않습니다 |

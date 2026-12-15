@@ -13,12 +13,15 @@ import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from fastapi.templating import Jinja2Templates
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AuthProvider
 from fastmcp.server.dependencies import get_access_token
 from pydantic import Field
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -30,6 +33,7 @@ from obsidian_share.core.ratelimit import RateLimits
 from obsidian_share.core.version import PRODUCT_VERSION
 from obsidian_share.mcp.auth import TokenAuth, token_info_from
 from obsidian_share.mcp.notes import NoteWriteError
+from obsidian_share.mcp.oauth import ObsidianOAuthProvider
 from obsidian_share.mcp.service import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, McpError, NoteService
 from obsidian_share.sync.gitcmd import GitError
 from obsidian_share.sync.repo import RepoStateError
@@ -39,6 +43,7 @@ from obsidian_share.vault.paths import PathError
 from obsidian_share.vault.registry import VaultRegistry
 from obsidian_share.vault.runtime import ReadOnlyVaultError
 from obsidian_share.web.admin.clientip import client_ip
+from obsidian_share.web.oauth_routes import build_oauth_router
 
 log = logging.getLogger(__name__)
 MCP_PATH = "/mcp"
@@ -103,7 +108,8 @@ async def _now(value: Callable[[], Any]) -> Any:
 
 
 def build_mcp(
-    tokens: TokenService, registry: VaultRegistry, audit: AuditService, limits: RateLimits | None = None
+    tokens: TokenService, registry: VaultRegistry, audit: AuditService, limits: RateLimits | None = None,
+    auth: AuthProvider | None = None,
 ) -> FastMCP:
     service = NoteService(registry, audit)
     limits = limits or RateLimits.disabled()
@@ -127,7 +133,7 @@ def build_mcp(
             return guarded
 
         return decorate
-    mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, version=PRODUCT_VERSION, auth=TokenAuth(tokens), mask_error_details=True)
+    mcp = FastMCP("obsidian_share_mcp", instructions=INSTRUCTIONS, version=PRODUCT_VERSION, auth=auth or TokenAuth(tokens), mask_error_details=True)
 
     @mcp.tool(name="obsidian_list_vaults", annotations=READ)
     @limited("read")
@@ -324,15 +330,36 @@ def build_mcp(
     return mcp
 
 
+# the OAuth endpoints the MCP SDK serves (only when OAUTH_ENABLED): discovery documents, registration, authorize, token, revoke
+OAUTH_PATHS = frozenset({"/authorize", "/token", "/register", "/revoke"})
+OAUTH_PREFIX = "/.well-known/oauth-"
+
+
+def _is_oauth_path(path: str) -> bool:
+    return path in OAUTH_PATHS or path.startswith(OAUTH_PREFIX)
+
+
 class _McpGate:
     """Route /mcp (and /mcp/) straight to the MCP app, ahead of the website's routing, after charging the
-    caller's ADDRESS: a flood of garbage tokens must not reach the token lookup (a database query each)."""
+    caller's ADDRESS: a flood of garbage tokens must not reach the token lookup (a database query each).
+    With OAuth on, the protocol endpoints (``/authorize``, ``/token``, ``/register``, ``/revoke`` and the
+    ``/.well-known/oauth-*`` documents) go the same way and draw on the same per-address budget."""
 
-    def __init__(self, app: ASGIApp, mcp_app: ASGIApp, limits: RateLimits | None = None) -> None:
-        self.app, self.mcp_app = app, mcp_app
+    def __init__(self, app: ASGIApp, mcp_app: ASGIApp, limits: RateLimits | None = None, oauth: bool = False) -> None:
+        self.app, self.mcp_app, self.oauth = app, mcp_app, oauth
         self.limits = limits or RateLimits.disabled()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.oauth and scope["type"] == "http" and _is_oauth_path(scope["path"]):
+            headers = dict(scope.get("headers") or [])
+            peer = scope["client"][0] if scope.get("client") else None
+            address = client_ip(peer, headers.get(b"x-forwarded-for", b"").decode("latin-1"), trusted=self.limits.trusted_proxies)
+            if (wait := self.limits.mcp_ip.acquire(address)) > 0:
+                retry = str(max(1, math.ceil(wait)))
+                await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers={"Retry-After": retry})(scope, receive, send)
+                return
+            await self.mcp_app(scope, receive, send)
+            return
         if scope["type"] == "http" and scope["path"] in (MCP_PATH, MCP_PATH + "/"):
             headers = dict(scope.get("headers") or [])
             peer = scope["client"][0] if scope.get("client") else None
@@ -348,7 +375,10 @@ class _McpGate:
 
 
 def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry, limits: RateLimits | None = None) -> None:
-    mcp = build_mcp(state.tokens, registry, state.audit, limits)
+    provider: ObsidianOAuthProvider | None = None
+    if state.settings.oauth_enabled:
+        provider = ObsidianOAuthProvider(settings=state.settings, tokens=state.tokens, factory=state.sessions, audit=state.audit)
+    mcp = build_mcp(state.tokens, registry, state.audit, limits, auth=provider)
     mcp_app = mcp.http_app(
         path=MCP_PATH, json_response=True, stateless_http=True, host_origin_protection=True,
         allowed_hosts=list(state.settings.allowed_hosts), allowed_origins=list(state.settings.allowed_origins),
@@ -362,4 +392,11 @@ def mount_mcp(app: FastAPI, state: AdminState, registry: VaultRegistry, limits: 
             yield
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(_McpGate, mcp_app=mcp_app, limits=limits)
+    if provider is not None:
+        # the consent page lives on the website's own app (it needs the console session), ahead of the website's catch-all routes
+        templates = Jinja2Templates(directory=str(Path(__file__).resolve().parents[1] / "templates"))
+        oauth_router = build_oauth_router(state, templates, provider)
+        app.include_router(oauth_router)
+        app.router.routes[:0] = [app.router.routes.pop() for _ in oauth_router.routes][::-1]
+        log.info("OAuth is on: consent page at %s/oauth/consent, issuer %s", state.settings.oauth_consent_base, state.settings.base_url)
+    app.add_middleware(_McpGate, mcp_app=mcp_app, limits=limits, oauth=provider is not None)

@@ -10,9 +10,10 @@ from __future__ import annotations
 import ipaddress
 import re
 from pathlib import Path
+from typing import Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_LENGTH = 32
@@ -34,6 +35,15 @@ class AppSettings(BaseSettings):
     # Extra origins (comma-separated) allowed besides BASE_URL, e.g. a tailnet-only console address when
     # BASE_URL is the public Funnel address. They are trusted exactly like BASE_URL: list only addresses you control.
     extra_origins: str = ""
+    # OAuth 2.1 authorization server for MCP clients that cannot send a static Bearer token (ChatGPT). Off by default:
+    # nothing OAuth-related is mounted unless you switch it on. The access tokens it issues are ordinary MCP tokens.
+    oauth_enabled: bool = False
+    # Origin that serves the consent page (it needs the console login), e.g. a tailnet-only https://host:8443 next to a
+    # public Funnel BASE_URL. Must be BASE_URL or one of EXTRA_ORIGINS. Empty = BASE_URL.
+    oauth_consent_origin: str = ""
+    # Redirect URIs (comma-separated, exact) a client may register besides the built-in ChatGPT ones. https only,
+    # or http://localhost / http://127.0.0.1 for local tools.
+    oauth_extra_redirect_uris: str = ""
     setup_token: SecretStr | None = None
     vaults_root: Path | None = None
     vault_path: Path | None = None
@@ -86,6 +96,42 @@ class AppSettings(BaseSettings):
             if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path not in {"", "/"} or parts.query or parts.fragment or re.search(r"\s", entry):
                 raise ValueError(f"EXTRA_ORIGINS: {entry!r} must be an origin like https://host[:port] (no path)")
         return ",".join(entry.rstrip("/") for entry in entries)
+
+    @field_validator("oauth_consent_origin")
+    @classmethod
+    def _valid_consent_origin(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value:
+            return ""
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.path or parts.query or parts.fragment or re.search(r"\s", value):
+            raise ValueError("OAUTH_CONSENT_ORIGIN must be an origin like https://host[:port] (no path)")
+        return value
+
+    @field_validator("oauth_extra_redirect_uris")
+    @classmethod
+    def _valid_extra_redirects(cls, value: str) -> str:
+        entries = [part.strip() for part in value.split(",") if part.strip()]
+        for entry in entries:
+            parts = urlsplit(entry)
+            local = parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1"}
+            if not (parts.scheme == "https" or local) or not parts.hostname or parts.fragment or re.search(r"\s", entry):
+                raise ValueError(f"OAUTH_EXTRA_REDIRECT_URIS: {entry!r} must be an https:// URI (or http://localhost / http://127.0.0.1)")
+        return ",".join(entries)
+
+    @model_validator(mode="after")
+    def _consent_origin_is_trusted(self) -> Self:
+        if self.oauth_consent_origin and self.oauth_consent_origin not in self.allowed_origins:
+            raise ValueError("OAUTH_CONSENT_ORIGIN must be BASE_URL or one of EXTRA_ORIGINS (the console only accepts those origins)")
+        return self
+
+    @property
+    def oauth_consent_base(self) -> str:
+        return self.oauth_consent_origin or self.base_url
+
+    @property
+    def oauth_redirect_allowlist(self) -> tuple[str, ...]:
+        return tuple(entry for entry in self.oauth_extra_redirect_uris.split(",") if entry)
 
     @field_validator("trusted_proxies")
     @classmethod

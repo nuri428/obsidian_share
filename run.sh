@@ -4,6 +4,7 @@
 #   ./run.sh                 포그라운드 (Ctrl+C로 종료)
 #   ./run.sh --bg            백그라운드, 로그는 data/server.log
 #   ./run.sh --funnel        서버를 띄운 뒤 Tailscale Funnel을 켭니다 (아래 "Funnel")
+#   ./run.sh --funnel-only   서버는 건드리지 않고 Funnel/Serve 설정만 (다시) 적용합니다 (launchd로 서버를 띄운 경우)
 #   ./run.sh --funnel-off    Funnel/Serve 설정을 지우고 끝냅니다 (서버는 건드리지 않습니다)
 #   ./run.sh --pull          실행 중인 서버에 GitHub pull(동기화)을 지금 하라고 요청하고 끝냅니다 (SIGUSR1)
 #   ./run.sh --funnel --bg   백그라운드로 띄우고 Funnel도 켭니다
@@ -12,6 +13,7 @@
 #
 # Funnel (인터넷에서 ChatGPT 등이 /mcp에 접속):
 #   https://<기기>.<tailnet>.ts.net        443   Funnel(공개)   /mcp 만 앱에 연결. 다른 경로는 404
+#                                                      (OAUTH_ENABLED=1이면 OAuth 엔드포인트도: /.well-known/oauth-*, /authorize, /token, /register, /revoke)
 #   https://<기기>.<tailnet>.ts.net:8443   8443  Serve(tailnet 전용)  앱 전체(콘솔 포함)
 #   .env 예:  BASE_URL=https://<기기>.<tailnet>.ts.net
 #             EXTRA_ORIGINS=https://<기기>.<tailnet>.ts.net:8443,http://<tailscale ip>:8000
@@ -21,15 +23,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TS="$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale)"
-FUNNEL=0; FUNNEL_OFF=0; BG=0; PULL=0
+FUNNEL=0; FUNNEL_OFF=0; FUNNEL_ONLY=0; BG=0; PULL=0
 for arg in "$@"; do
   case "$arg" in
     --bg) BG=1 ;;
     --funnel) FUNNEL=1 ;;
     --funnel-off) FUNNEL_OFF=1 ;;
+    --funnel-only) FUNNEL_ONLY=1 ;;
     --pull) PULL=1 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
-    *) echo "error: 알 수 없는 옵션 $arg (--bg, --funnel, --funnel-off, --pull)" >&2; exit 2 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    *) echo "error: 알 수 없는 옵션 $arg (--bg, --funnel, --funnel-only, --funnel-off, --pull)" >&2; exit 2 ;;
   esac
 done
 
@@ -68,8 +71,9 @@ if [[ ! "$HOST" =~ ^[0-9.]+$ ]]; then
   echo "error: 바인드 주소를 정할 수 없습니다 ('$HOST'). .env에 BIND_HOST=<IP>를 지정하세요." >&2; exit 1
 fi
 
+# --funnel-only: 서버 없이 Funnel/Serve 설정만 적용하고 끝냅니다 (함수는 아래에 정의돼 있어 호출만 뒤로 미룹니다)
 # 이미 떠 있으면 중복 실행하지 않습니다.
-if lsof -iTCP:"$PORT" -sTCP:LISTEN -nP >/dev/null 2>&1; then
+if [ "$FUNNEL_ONLY" != 1 ] && lsof -iTCP:"$PORT" -sTCP:LISTEN -nP >/dev/null 2>&1; then
   echo "error: 포트 $PORT 가 이미 사용 중입니다. (pkill -f 'obsidian-share run' 로 종료)" >&2; exit 1
 fi
 
@@ -87,8 +91,17 @@ enable_funnel() {
   "$TS" serve reset >/dev/null; "$TS" funnel reset >/dev/null
   "$TS" serve --bg --https=8443 "http://$HOST:$PORT"
   "$TS" funnel --bg --https=443 --set-path=/mcp "http://$HOST:$PORT/mcp"
+  # OAUTH_ENABLED=1: the endpoints OpenAI's servers call (discovery, registration, authorize, token). The consent page
+  # and the console stay on :8443 (tailnet only): /authorize only validates the request and redirects the browser there.
+  if [[ "$(env_get OAUTH_ENABLED | tr '[:upper:]' '[:lower:]')" =~ ^(1|true|yes|on)$ ]]; then
+    for path in /.well-known/oauth-protected-resource /.well-known/oauth-authorization-server /authorize /token /register /revoke; do
+      "$TS" funnel --bg --https=443 --set-path="$path" "http://$HOST:$PORT$path"
+    done
+  fi
   "$TS" funnel status
 }
+
+if [ "$FUNNEL_ONLY" = 1 ]; then enable_funnel; exit 0; fi
 
 echo "obsidian-share: http://$HOST:$PORT  (BASE_URL=$BASE_URL)"
 if [ "$BG" = 1 ] || [ "$FUNNEL" = 1 ]; then

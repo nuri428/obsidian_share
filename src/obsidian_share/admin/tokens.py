@@ -90,6 +90,7 @@ class TokenService:
         scopes: Sequence[str],
         vault_slugs: Sequence[str],
         expires_in_days: int | None,
+        expires_in: timedelta | None = None,
     ) -> tuple[str, TokenView]:
         name = name.strip()
         if not name or len(name) > 100 or _CONTROL.search(name):
@@ -100,6 +101,8 @@ class TokenService:
         slugs = sorted(set(vault_slugs))
         if not slugs:
             raise TokenError("토큰이 접근할 볼트를 하나 이상 선택해야 합니다 ('모든 볼트' 토큰은 없습니다)")
+        if expires_in is not None and expires_in <= timedelta(0):
+            raise TokenError("만료 시간은 0보다 커야 합니다")
         if expires_in_days is not None and not 1 <= expires_in_days <= MAX_EXPIRY_DAYS:
             raise TokenError(f"만료일은 1~{MAX_EXPIRY_DAYS}일이어야 합니다")
         now = self._clock()
@@ -123,7 +126,7 @@ class TokenService:
                 raise TokenError(f"사용자당 활성 토큰은 최대 {MAX_TOKENS_PER_USER}개입니다. 안 쓰는 토큰을 폐기하세요")
             row = ApiToken(
                 name=name, user_id=owner_id, token_hash=digest, prefix=prefix, scopes=wanted_scopes,
-                expires_at=now + timedelta(days=expires_in_days) if expires_in_days else None,
+                expires_at=now + expires_in if expires_in is not None else (now + timedelta(days=expires_in_days) if expires_in_days else None),
                 created_at=now, vaults=vaults,
             )
             session.add(row)

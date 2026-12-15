@@ -181,6 +181,40 @@ class ApiToken(Base):
     vaults: Mapped[list[Vault]] = relationship(secondary=api_token_vaults, passive_deletes=True)
 
 
+class OAuthClient(Base):
+    """A dynamically registered OAuth client (RFC 7591). Public clients only (PKCE, no secret): ``info`` is the
+    registration document as the MCP SDK parsed it, with the redirect URIs already checked against the allowlist."""
+
+    __tablename__ = "oauth_clients"
+
+    client_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    info: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+
+class OAuthGrant(Base):
+    """One consent: what an administrator allowed a client to do, and the refresh token that renews it.
+
+    Only hashes are stored. ``prev_refresh_hash`` is the token that was just rotated away: presenting it again means
+    the refresh token leaked (or the client replayed it), so the whole grant and its current access token are revoked.
+    ``access_token_id`` is the ApiToken the grant last issued; revoking that token in the console ends the grant."""
+
+    __tablename__ = "oauth_grants"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    client_id: Mapped[str] = mapped_column(ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    scopes: Mapped[list[str]] = mapped_column(JSON)
+    vault_slugs: Mapped[list[str]] = mapped_column(JSON)
+    resource: Mapped[str | None] = mapped_column(String(300), default=None)
+    refresh_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    prev_refresh_hash: Mapped[str | None] = mapped_column(String(64), default=None)
+    access_token_id: Mapped[str | None] = mapped_column(String(32), default=None)
+    refresh_expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
+
+
 class SiteSettingsRow(Base):
     __tablename__ = "site_settings"
     __table_args__ = (CheckConstraint("id = 1", name="ck_site_settings_singleton"),)

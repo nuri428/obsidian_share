@@ -1,0 +1,40 @@
+{% extends "admin/base.html" %}
+{% block title %}클라이언트 승인{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>클라이언트 승인</h1>
+  {% if error %}<p class="alert error" role="alert">{{ error }}</p>{% endif %}
+  {% if expired %}
+  <p>이 요청은 만료되었거나 이미 처리되었습니다. 클라이언트(ChatGPT)에서 연결을 다시 시도하세요.</p>
+  {% else %}
+  <p><strong>{{ client_name }}</strong> 이(가) 이 서버의 노트에 접근하려고 합니다.</p>
+  <p class="alert" role="note"><strong>방금 직접 연결을 시작한 경우에만 승인하세요.</strong> 링크를 받았거나 시작한 기억이 없다면 <strong>거부</strong>하세요. 승인하면 그 요청을 시작한 쪽이 이 서버의 노트에 접근하게 됩니다.</p>
+  <p class="muted small">돌아갈 주소: <code>{{ redirect_host }}</code></p>
+  <form method="post" action="/oauth/consent">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="request_id" value="{{ request_id }}">
+    <fieldset>
+      <legend>허용할 권한</legend>
+      {% for scope in scopes %}
+      <label class="check">
+        <input type="checkbox" name="scopes" value="{{ scope }}" {% if scope == 'read' %}checked{% endif %}
+               {% if scope == 'write' and not can_write %}disabled{% endif %}>
+        {% if scope == 'read' %}읽기: 노트 조회와 검색{% else %}쓰기: 노트 생성·수정·이동·삭제 (git 커밋으로 남습니다){% if not can_write %} — 관리자만 허용할 수 있습니다{% endif %}{% endif %}
+      </label>
+      {% endfor %}
+    </fieldset>
+    <fieldset>
+      <legend>접근할 볼트</legend>
+      {% for slug in vault_slugs %}
+      <label class="check"><input type="checkbox" name="vaults" value="{{ slug }}" {% if vault_slugs|length == 1 %}checked{% endif %}> {{ slug }}</label>
+      {% endfor %}
+    </fieldset>
+    <p class="muted small">승인하면 1시간짜리 액세스 토큰이 발급되고 자동으로 갱신됩니다. <a href="/admin/tokens">MCP 토큰</a> 메뉴에서 언제든 폐기할 수 있고, 폐기하면 갱신도 멈춥니다.</p>
+    <div class="actions">
+      <button class="btn primary" type="submit" name="decision" value="approve">승인</button>
+      <button class="btn" type="submit" name="decision" value="deny">거부</button>
+    </div>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- OAuth 2.1 authorization server for MCP clients that cannot send a static Bearer token (ChatGPT), off unless `OAUTH_ENABLED=1`: dynamic client registration restricted to an allowlist of redirect URIs, PKCE `S256` only, a console-login consent page (scopes and vaults chosen by the administrator), 1-hour access tokens that are ordinary MCP tokens, rotating 30-day refresh tokens (a replayed one revokes the grant; revoking the token in the console ends it). `OAUTH_CONSENT_ORIGIN`, `OAUTH_EXTRA_REDIRECT_URIS`; `./run.sh --funnel` opens the OAuth endpoints too.
 - Pull on demand: the MCP tool `obsidian_sync` (a `read` token may call it; same logic as the console's "지금 동기화"; audited as `mcp.vault_synced`) and `./run.sh --pull`, which sends SIGUSR1 to the running server so every sync loop pulls now.
 - `deploy/launchd/`: a LaunchAgent example that starts `run.sh` at login and restarts it if it dies (README: macOS autostart).
 - Sidebar tree: the folders a reader opened or closed are remembered across pages, the current note is highlighted (its folders are opened), and the sidebar's scroll position is kept (`static/js/sidebar.js`).

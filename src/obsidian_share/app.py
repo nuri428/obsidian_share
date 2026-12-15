@@ -107,7 +107,8 @@ def create_app(
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next) -> Response:
-        if (request.url.path == "/admin" or request.url.path.startswith("/admin/")) and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        console = request.url.path == "/admin" or request.url.path.startswith("/admin/") or request.url.path == "/oauth/consent"
+        if console and request.method not in {"GET", "HEAD", "OPTIONS"}:
             length = request.headers.get("content-length", "")
             if not length.isdigit():
                 return JSONResponse({"detail": "Content-Length가 필요합니다"}, status_code=411)
@@ -116,8 +117,8 @@ def create_app(
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-        if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
-            # the console shows tokens and settings: never cache it, never index it
+        if console:
+            # the console shows tokens and settings (and the OAuth consent page is part of it): never cache it, never index it
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Robots-Tag"] = "noindex, nofollow"
         return response

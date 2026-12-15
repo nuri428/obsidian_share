@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -21,6 +23,15 @@ from obsidian_share.web.admin.pages import render
 
 SETUP_THRESHOLD = 5
 GENERIC_LOGIN_ERROR = "사용자명 또는 비밀번호가 올바르지 않거나, 시도가 너무 많습니다. 잠시 후 다시 시도하세요."
+
+
+_NEXT = re.compile(r"^/oauth/consent\?request=[A-Za-z0-9_%-]{1,80}$")
+
+
+def safe_next(value: str) -> str:
+    """Where to go after logging in. Only the OAuth consent page qualifies: anything else (another site, another path)
+    is ignored, so the login form cannot be used as an open redirect."""
+    return value if _NEXT.match(value) else ""
 
 
 def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRouter:
@@ -89,9 +100,10 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
     # ---- login / logout ---------------------------------------------------------------------------
     @router.get("/admin/login", include_in_schema=False)
     def login_form(request: Request) -> Response:
+        after = safe_next(request.query_params.get("next", ""))
         if current_session(request) is not None:
-            return RedirectResponse("/admin/", status_code=303)
-        return page(request, "admin/login.html", csrf_token=state.auth.login_csrf_token())
+            return RedirectResponse(after or "/admin/", status_code=303)
+        return page(request, "admin/login.html", csrf_token=state.auth.login_csrf_token(), next=after)
 
     @router.post("/admin/login", include_in_schema=False)
     def login_submit(
@@ -99,7 +111,9 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
         csrf_token: str = Form(""),
         username: str = Form(""),
         password: str = Form(""),
+        next: str = Form(""),
     ) -> Response:
+        after = safe_next(next)
         if not state.auth.verify_login_csrf(csrf_token):
             raise HTTPException(status_code=403, detail="보안 토큰이 올바르지 않습니다. 페이지를 새로 고친 뒤 다시 시도하세요")
         ip = request_ip(request)
@@ -115,10 +129,10 @@ def build_auth_router(state: AdminState, templates: Jinja2Templates) -> APIRoute
                 state.audit.record(actor, "auth.login_failed", ip=ip)
             return page(
                 request, "admin/login.html", status_code=401,
-                csrf_token=state.auth.login_csrf_token(), error=GENERIC_LOGIN_ERROR, username=normalise_username(username)[:64],
+                csrf_token=state.auth.login_csrf_token(), error=GENERIC_LOGIN_ERROR, username=normalise_username(username)[:64], next=after,
             )
         state.audit.record(actor, "auth.login", ip=ip)
-        response = RedirectResponse("/admin/", status_code=303)
+        response = RedirectResponse(after or "/admin/", status_code=303)
         set_cookie(response, outcome.session_id)
         return response
 

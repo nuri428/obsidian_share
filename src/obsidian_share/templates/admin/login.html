@@ -6,6 +6,7 @@
   {% if error %}<p class="alert error" role="alert">{{ error }}</p>{% endif %}
   <form method="post" action="/admin/login">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
     <label>사용자명
       <input name="username" value="{{ username or '' }}" required maxlength="64" autofocus autocomplete="username">
     </label>
