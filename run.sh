@@ -5,6 +5,7 @@
 #   ./run.sh --bg            백그라운드, 로그는 data/server.log
 #   ./run.sh --funnel        서버를 띄운 뒤 Tailscale Funnel을 켭니다 (아래 "Funnel")
 #   ./run.sh --funnel-off    Funnel/Serve 설정을 지우고 끝냅니다 (서버는 건드리지 않습니다)
+#   ./run.sh --pull          실행 중인 서버에 GitHub pull(동기화)을 지금 하라고 요청하고 끝냅니다 (SIGUSR1)
 #   ./run.sh --funnel --bg   백그라운드로 띄우고 Funnel도 켭니다
 #
 # 바인드 주소: .env의 BIND_HOST / BIND_PORT. 없으면 BASE_URL의 호스트/포트를 씁니다.
@@ -20,20 +21,30 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TS="$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale)"
-FUNNEL=0; FUNNEL_OFF=0; BG=0
+FUNNEL=0; FUNNEL_OFF=0; BG=0; PULL=0
 for arg in "$@"; do
   case "$arg" in
     --bg) BG=1 ;;
     --funnel) FUNNEL=1 ;;
     --funnel-off) FUNNEL_OFF=1 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
-    *) echo "error: 알 수 없는 옵션 $arg (--bg, --funnel, --funnel-off)" >&2; exit 2 ;;
+    --pull) PULL=1 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "error: 알 수 없는 옵션 $arg (--bg, --funnel, --funnel-off, --pull)" >&2; exit 2 ;;
   esac
 done
 
 if [ "$FUNNEL_OFF" = 1 ]; then
   "$TS" funnel reset && "$TS" serve reset
   echo "Funnel/Serve 설정을 지웠습니다."; exit 0
+fi
+
+if [ "$PULL" = 1 ]; then
+  # 서버는 SIGUSR1을 받으면 모든 볼트의 동기화 루프를 깨웁니다 (같은 사용자만 보낼 수 있어 인증이 필요 없습니다).
+  PID="$(pgrep -f 'obsidian-share run' | head -1 || true)"
+  [ -n "$PID" ] || { echo "error: 실행 중인 서버가 없습니다. (./run.sh --bg)" >&2; exit 1; }
+  kill -USR1 "$PID"
+  echo "동기화를 요청했습니다 (pid $PID). 결과는 data/server.log 또는 obsidian_vault_status의 sync 항목에서 확인하세요."
+  exit 0
 fi
 
 [ -f .env ] || { echo "error: .env가 없습니다 (SECRET_KEY, BASE_URL, DATA_DIR 등을 설정하세요)" >&2; exit 1; }

@@ -37,7 +37,7 @@ def test_the_skill_mentions_every_tool_and_only_real_ones():
     mentioned = set(re.findall(r"\bobsidian_[a-z_]+\b", skill))
     real = tool_names()
     assert mentioned <= real, f"the skill names tools that do not exist: {mentioned - real}"
-    assert real == {"obsidian_" + n for n in ["list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status", "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note", "recent_changes", "note_history", "lint"]}
+    assert real == {"obsidian_" + n for n in ["list_vaults", "list_notes", "read_note", "search_notes", "get_links", "vault_status", "sync", "create_note", "update_note", "append_to_note", "set_visibility", "move_note", "delete_note", "recent_changes", "note_history", "lint"]}
     for must in ("confirm_public", "expected_sha", "has_more", "next_cursor", "Conflict"):
         assert must in skill, must
 

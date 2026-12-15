@@ -47,6 +47,7 @@ MAX_MCP_BODY = MAX_NOTE_BYTES * 2 + 64 * 1024  # a note, JSON-escaped, plus enve
 INSTRUCTIONS = """\
 Read, search and edit an Obsidian vault that is kept in git. You see the WHOLE vault, public and
 private notes alike; every note reports its `visibility` (what the anonymous website shows).
+The server pulls from git about once a minute; call obsidian_sync to pull right now (after the user changed something elsewhere).
 Workflow: obsidian_search_notes / obsidian_list_notes -> obsidian_read_note (gives `sha`) ->
 obsidian_update_note(expected_sha=sha). Prefer obsidian_append_to_note for additions. Paths are vault-relative and end in .md. Wikilinks use
 [[Note Name]]. Every write becomes a git commit. Making a private note public needs
@@ -62,6 +63,7 @@ Visibility = Annotated[Literal["all", "public", "private"], Field(description="F
 READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
 DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+SYNC = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}  # talks to the git remote
 
 
 def _caller() -> TokenInfo:
@@ -194,6 +196,17 @@ def build_mcp(
         read_only_reason, warnings, sync: {state, last_error, last_sync_at, unpushed_commits}}.
         `publication` tells what the website publishes: for an LLM wiki only `public_folder`, minus pages tagged with a private tag."""
         return await _guard(_now(lambda: service.vault_status(_caller(), vault)))
+
+    @mcp.tool(name="obsidian_sync", annotations=SYNC)
+    @limited("write")
+    async def sync(vault: Vault = None) -> dict[str, Any]:
+        """Pull the latest changes from the git remote NOW (the server does it on its own every minute or so) and push
+        what is waiting. Use it right after the user says they changed something in Obsidian or on GitHub, so the
+        notes you read are current. Never discards local work: it only fast-forwards. Needs a git-backed vault.
+
+        Returns {slug, outcome: synced|attention|blocked|error, pulled: bool (new commits arrived), notes_before, notes,
+        sync: {state, last_error, last_sync_at, unpushed_commits}}. If `outcome` is not `synced`, read `sync.last_error`."""
+        return await _guard(_now(lambda: service.sync_vault(_caller(), vault)))
 
     @mcp.tool(name="obsidian_recent_changes", annotations=READ)
     @limited("read")

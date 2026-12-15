@@ -179,6 +179,7 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 | `obsidian_search_notes` | read | 공개/비공개 **전체** 검색 |
 | `obsidian_get_links` | read | 링크 그래프 |
 | `obsidian_vault_status` | read | 동기화 상태, 볼트 종류, **쓰기가 거절될 상태인지(`writable`)**, `publication`(웹이 공개하는 범위) |
+| `obsidian_sync` | read | **지금 GitHub에서 pull**(그리고 밀리지 않은 커밋 push). 서버는 1분마다 알아서 하지만, Obsidian이나 GitHub에서 방금 바꾼 걸 바로 보려면 에이전트가 호출합니다. fast-forward만 하므로 로컬 작업을 버리지 않습니다 |
 | `obsidian_recent_changes` | read | 노트를 바꾼 최근 git 커밋과 파일별 공개 여부 |
 | `obsidian_note_history` | read | 한 노트의 커밋 이력(이름 변경 추적) |
 | `obsidian_lint` | read | 고아·깨진 링크·`sources` 누락·공개/비공개 경계 점검 |
@@ -194,6 +195,7 @@ Codex는 `~/.codex/config.toml`에 `[mcp_servers.obsidian]`, `url`, `bearer_toke
 - 커밋 작성자는 `<토큰 이름> via MCP`이고, 서버는 **자기가 건드린 경로만** 커밋합니다(사용자가 스테이징한 변경은 건드리지 않습니다).
 
 ## Git 동기화
+- **지금 바로 pull** 하려면 세 가지 방법이 있습니다(주기는 기본 60초). 콘솔의 볼트 화면 **"지금 동기화"** 버튼, 에이전트가 MCP **`obsidian_sync`** 호출, 터미널에서 **`./run.sh --pull`**(서버 프로세스에 `SIGUSR1`을 보내 모든 볼트의 동기화 루프를 깨웁니다. 같은 사용자만 보낼 수 있어 인증이 필요 없습니다). 셋 다 같은 동기화 로직이고 fast-forward만 합니다.
 - 쓰기는 즉시 commit하고 push는 잠시 모아서 합니다. pull은 **fast-forward만** 하며 autostash는 쓰지 않습니다(열려 있는 파일을 덮어쓰지 않기 위해).
 - 호스트의 Obsidian Git 플러그인이 같은 폴더를 관리한다면 볼트의 `sync_owner`를 `external`로 두세요. 서버는 pull/push를 하지 않고 따라가기만 합니다.
 - git 2.39 미만이면 경고합니다. 배포 이미지는 2.39를 씁니다.

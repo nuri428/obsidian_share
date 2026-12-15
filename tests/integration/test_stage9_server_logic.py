@@ -32,6 +32,36 @@ def test_vault_status_works_after_the_first_sync_and_reports_an_iso_timestamp(h)
     assert abs(datetime.fromisoformat(stamp).timestamp() - time.time()) < 120
 
 
+# --- obsidian_sync: pull now ---------------------------------------------------------------------------------
+def test_obsidian_sync_pulls_now_for_a_read_token_reports_the_state_and_is_audited(h):
+    out = h.ok(h.token(scopes=("read",), name="reader"), "obsidian_sync")
+    assert out["slug"] == "main" and out["outcome"] in {"synced", "attention", "blocked", "error"}
+    assert isinstance(out["pulled"], bool) and out["notes"] >= 0 and out["notes_before"] >= 0
+    assert out["sync"]["state"] in {"ok", "attention", "blocked", "error", "idle"}
+    status = h.ok(h.token(scopes=("read",)), "obsidian_vault_status")
+    assert status["sync"] == out["sync"], "the same shape and the same state as obsidian_vault_status"
+    with h.con.state.sessions() as s:
+        row = s.scalar(select(AuditLog).where(AuditLog.action == "mcp.vault_synced"))
+    assert row.actor == "mcp:reader" and row.detail["outcome"] == out["outcome"]
+
+
+def test_obsidian_sync_refuses_a_vault_outside_the_token_and_one_without_git(h):
+    assert "not found" in h.fail(h.token(vaults=("main",)), "obsidian_sync", vault="nope")
+    h.con.registry.get("main").worker = None
+    assert "nothing to pull" in h.fail(h.token(), "obsidian_sync")
+
+
+def test_the_sync_signal_wakes_every_running_loop(h):
+    registry = h.con.registry
+    runtime = registry.get("main")
+    kicked = []
+    runtime.kick = lambda: kicked.append(runtime.config.slug)
+    runtime.loop = object()  # "a loop is running"
+    assert registry.kick_all() == 1 and kicked == ["main"]
+    runtime.loop = None
+    assert registry.kick_all() == 0, "a vault without a running loop is not counted"
+
+
 def test_the_admin_dashboard_shows_a_readable_time_after_a_sync(h):
     h.con.registry.get("main").worker.sync_once()
     page = h.con.admin.get("/admin/").text

@@ -9,6 +9,9 @@ The vault lives in git and is served by the user's own obsidian-share server. Yo
 `obsidian_*` MCP tools. Every write becomes a git commit signed "<token name> via MCP", so the user can always
 review or revert it.
 
+**Fresh data**: the server pulls from git on its own about once a minute. When the user says they just changed
+something in Obsidian or on GitHub, call `obsidian_sync` first (it pulls now and never discards local work), then read.
+
 ## You can see everything, the website cannot
 The tools cover **all** notes, public and private. Each note reports `visibility: {public, reason}`, which is
 what an anonymous visitor of the website would see. Never copy private content into a note that is (or will

@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import signal
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -324,6 +325,18 @@ class VaultRegistry:
         return [runtime.status() for runtime in self._runtimes.values()]
 
     # ---- lifecycle (app lifespan) -----------------------------------------------------
+    def kick_all(self) -> int:
+        """Ask every running sync loop to pull now. Returns how many were asked."""
+        kicked = 0
+        for runtime in self._runtimes.values():
+            if runtime.loop is not None:
+                runtime.kick()
+                kicked += 1
+        return kicked
+
+    def _on_sync_signal(self) -> None:
+        log.info("SIGUSR1: syncing %d vault(s) now", self.kick_all())
+
     async def start(self) -> None:
         self._started = True
         self._executor = ThreadPoolExecutor(max_workers=self._sync_threads, thread_name_prefix="vault-sync")
@@ -332,9 +345,20 @@ class VaultRegistry:
                 runtime.start(self._executor)
             except Exception:
                 log.exception("vault %s: could not start its sync loop", runtime.config.slug)
+        # `kill -USR1 <pid>` (./run.sh --pull) asks for an immediate pull; only the process's own user can send it
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, self._on_sync_signal)
+            except (NotImplementedError, RuntimeError, ValueError):
+                log.debug("SIGUSR1 handler not installed (no signal support on this loop)")
 
     async def stop(self) -> None:
         self._started = False
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                asyncio.get_running_loop().remove_signal_handler(signal.SIGUSR1)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
         runtimes = list(self._runtimes.values())
         results = await asyncio.gather(*(r.stop() for r in runtimes), return_exceptions=True)
         for runtime, result in zip(runtimes, results, strict=True):

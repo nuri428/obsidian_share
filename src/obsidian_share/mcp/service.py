@@ -246,6 +246,36 @@ class NoteService:
         graph = runtime.index.snapshot().local_graph(rel, depth=max(1, min(depth, 3)), public_only=False)
         return {"center": rel, **graph}
 
+    @staticmethod
+    def _sync_view(sync: Any) -> dict[str, Any] | None:
+        if sync is None:
+            return None
+        return {
+            "state": sync.state, "last_error": sync.last_error,
+            "last_sync_at": datetime.fromtimestamp(sync.last_sync_at, UTC).isoformat() if sync.last_sync_at else None,
+            "unpushed_commits": sync.unpushed,
+        }
+
+    def sync_vault(self, info: TokenInfo, vault: str | None) -> dict[str, Any]:
+        """Pull the remote now (and push what waits), exactly what the console's "지금 동기화" does. Blocking (runs git):
+        the server calls it off the event loop. A `read` token may do it: it only mirrors what the remote already has,
+        the background loop does the same every interval, and it never discards local work (fast-forward only)."""
+        runtime = self.runtime_for(info, vault, "read")
+        if runtime.worker is None:
+            raise McpError("This vault is not synchronised with git (it is read-only or has no remote): there is nothing to pull.")
+        before = runtime.status()
+        report = runtime.worker.sync_once()
+        after = runtime.status()
+        try:
+            self._audit.record(f"mcp:{info.name}", "mcp.vault_synced", target=runtime.config.slug, detail={"outcome": report.outcome})
+        except Exception:
+            log.exception("audit record failed for an MCP sync of %s", runtime.config.slug)
+        moved = before.sync is not None and after.sync is not None and before.sync.head != after.sync.head
+        return {
+            "slug": after.slug, "outcome": report.outcome, "pulled": moved,
+            "notes_before": before.notes, "notes": after.notes, "sync": self._sync_view(after.sync),
+        }
+
     def vault_status(self, info: TokenInfo, vault: str | None) -> dict[str, Any]:
         runtime = self.runtime_for(info, vault, "read")
         status = runtime.status()
@@ -261,11 +291,7 @@ class NoteService:
             },
             "writable": blocker is None, "read_only_reason": blocker,
             "warnings": list(status.warnings),
-            "sync": None if sync is None else {
-                "state": sync.state, "last_error": sync.last_error,
-                "last_sync_at": datetime.fromtimestamp(sync.last_sync_at, UTC).isoformat() if sync.last_sync_at else None,
-                "unpushed_commits": sync.unpushed,
-            },
+            "sync": self._sync_view(sync),
         }
 
     def _history_repo(self, runtime: VaultRuntime) -> Any:
