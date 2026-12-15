@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Pull on demand: the MCP tool `obsidian_sync` (a `read` token may call it; same logic as the console's "지금 동기화"; audited as `mcp.vault_synced`) and `./run.sh --pull`, which sends SIGUSR1 to the running server so every sync loop pulls now.
+- `deploy/launchd/`: a LaunchAgent example that starts `run.sh` at login and restarts it if it dies (README: macOS autostart).
 - Sidebar tree: the folders a reader opened or closed are remembered across pages, the current note is highlighted (its folders are opened), and the sidebar's scroll position is kept (`static/js/sidebar.js`).
 - `EXTRA_ORIGINS`: extra origins trusted like `BASE_URL` (console CSRF check and the MCP Host/Origin check), e.g. a tailnet-only console address next to a public Funnel `BASE_URL`.
 - `run.sh`: starts the server with the `gh` token as the git PAT; `--funnel` publishes only `/mcp` through Tailscale Funnel and serves the whole app tailnet-only on `:8443`; `--funnel-off` removes it.

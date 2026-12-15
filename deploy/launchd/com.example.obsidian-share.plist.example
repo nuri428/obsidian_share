@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS: start obsidian-share when you log in, and restart it if it dies.
+  Install (see README, "macOS에서 로그인 시 자동 실행"):
+    sed "s|__PROJECT_DIR__|$PWD|g" deploy/launchd/com.example.obsidian-share.plist.example \
+      > ~/Library/LaunchAgents/com.example.obsidian-share.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.obsidian-share.plist
+  Change the Label (and the file name) if you like; they only have to match each other.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.obsidian-share</string>
+  <!-- run.sh reads .env, injects the gh token as the git PAT and execs the server in the foreground, so launchd supervises it -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__PROJECT_DIR__/run.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__PROJECT_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- uv and gh live in Homebrew's prefix; launchd does not read your shell profile -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+  <key>StandardOutPath</key>
+  <string>__PROJECT_DIR__/data/server.log</string>
+  <key>StandardErrorPath</key>
+  <string>__PROJECT_DIR__/data/server.log</string>
+</dict>
+</plist>

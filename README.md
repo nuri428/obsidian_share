@@ -68,6 +68,27 @@ TRUSTED_PROXIES=100.64.0.1
 - 세션 쿠키는 `BASE_URL`이 `https://`일 때 Secure라서, 콘솔도 https 주소(`:8443`)로 열어야 로그인됩니다. `http://100.x:8000`은 MCP 용도로만 쓰세요.
 - `/mcp`는 `osk_` 토큰 하나로 보호되니, 인터넷에 열 때는 읽기 전용 토큰이나 범위를 좁힌 토큰을 쓰세요. 클라이언트가 Bearer 헤더 방식을 지원하는지 확인하세요(OAuth만 받는 클라이언트도 있습니다).
 
+## macOS에서 로그인 시 자동 실행 (launchd)
+
+맥에서 서버를 계속 띄워 두려면 LaunchAgent로 등록합니다. 로그인하면 `run.sh`가 서버를 시작하고, 죽으면 15초 뒤 다시 살립니다. `deploy/launchd/`의 예시 파일을 복사해 경로를 채웁니다.
+
+```bash
+sed "s|__PROJECT_DIR__|$PWD|g" deploy/launchd/com.example.obsidian-share.plist.example \
+  > ~/Library/LaunchAgents/com.example.obsidian-share.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.obsidian-share.plist
+```
+
+```bash
+launchctl print gui/$(id -u)/com.example.obsidian-share | head   # 상태
+launchctl kickstart -k gui/$(id -u)/com.example.obsidian-share   # 재시작 (코드나 .env를 고친 뒤)
+launchctl bootout gui/$(id -u)/com.example.obsidian-share        # 끄기 (자동 복구도 멈춤)
+```
+
+- 포트를 이미 쓰는 서버가 있으면 `run.sh`가 거절합니다. 수동으로 띄운 서버(`./run.sh --bg`)는 먼저 `pkill -f 'obsidian-share run'`으로 내리세요.
+- **로그인한 사용자 세션**에서 실행되므로, 재부팅 후 로그인해야 시작합니다(자동 로그인을 켜 두면 재부팅만으로 올라옵니다). 키체인의 `gh` 토큰을 읽어 Git PAT로 쓰기 때문에 LaunchDaemon(로그인 전 실행)으로는 동기화가 되지 않습니다.
+- 로그는 `data/server.log`입니다. Tailscale Funnel/Serve 설정은 Tailscale 데몬이 보관하므로 재부팅해도 유지됩니다.
+- 처음 한 번은 `obsidian_vault_status`의 `sync.state`가 `ok`인지 확인하세요(키체인 접근 확인).
+
 ## 설정 (환경변수)
 
 | 변수 | 필수 | 설명 |
