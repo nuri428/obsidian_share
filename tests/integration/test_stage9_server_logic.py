@@ -52,14 +52,14 @@ def test_obsidian_sync_refuses_a_vault_outside_the_token_and_one_without_git(h):
 
 
 def test_the_sync_signal_wakes_every_running_loop(h):
-    registry = h.con.registry
-    runtime = registry.get("main")
+    vaults = h.con.registry
+    runtime = vaults.get("main")
     kicked = []
     runtime.kick = lambda: kicked.append(runtime.config.slug)
     runtime.loop = object()  # "a loop is running"
-    assert registry.kick_all() == 1 and kicked == ["main"]
+    assert vaults.kick_all() == 1 and kicked == ["main"]
     runtime.loop = None
-    assert registry.kick_all() == 0, "a vault without a running loop is not counted"
+    assert vaults.kick_all() == 0, "a vault without a running loop is not counted"
 
 
 def test_the_admin_dashboard_shows_a_readable_time_after_a_sync(h):
